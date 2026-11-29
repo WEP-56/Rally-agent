@@ -153,6 +153,12 @@ export function businessHandlers(
 			return state;
 		},
 		[IpcChannel.tasksState]: () => supervisor.board(),
+		[IpcChannel.tasksDetail]: (taskId: unknown) => {
+			if (typeof taskId !== "string") throw new Error("无效任务编号");
+			const task = supervisor.store.get(taskId);
+			if (!task) throw new Error("任务不存在或已删除");
+			return supervisor.store.view(task);
+		},
 		[IpcChannel.tasksApprove]: (taskId: unknown) => supervisor.approve(String(taskId)),
 		[IpcChannel.tasksCancel]: (taskId: unknown) => supervisor.cancel(String(taskId)),
 		[IpcChannel.tasksArchive]: (taskId: string, archived: boolean) => supervisor.archive(taskId, archived),

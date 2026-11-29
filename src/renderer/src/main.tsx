@@ -23,6 +23,12 @@ function SetupAppearance() {
 }
 function Connected() {
 	const [online, setOnline] = useState(isConnected);
+	const [showConnectionStatus, setShowConnectionStatus] = useState(false);
+	useEffect(() => {
+		if (online) { setShowConnectionStatus(false); return; }
+		const timer = setTimeout(() => setShowConnectionStatus(true), 1500);
+		return () => clearTimeout(timer);
+	}, [online]);
 	useEffect(() => {
 		setOnline(isConnected());
 		const cb = (event: Event) => setOnline((event as CustomEvent<boolean>).detail);
@@ -32,7 +38,7 @@ function Connected() {
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<Ready />
-			{!online && (
+			{!online && showConnectionStatus && (
 				<div
 					className="flex flex-wrap items-center justify-between gap-2 bg-warn-soft px-4 py-2 text-sm"
 					role="status"

@@ -19,8 +19,10 @@ import { ScheduledWorkerBadge } from "./ScheduledWorkerBadge";
 import { AttachmentCards } from "./Attachments";
 import { AgentBrowserCard } from "./AgentBrowser";
 import { useAgentBrowsers } from "../agent-browser";
+import { useTaskDetail } from "../tasks";
 
-export function TaskView({ task, onMention }: { task: Task; onMention: (t: Task) => void }) {
+export function TaskView({ task: summary, onMention, visible = true }: { task: Task; onMention: (t: Task) => void; visible?: boolean }) {
+  const { task, loading, error, reload } = useTaskDetail(summary, visible);
   const { config, openTab } = useApp();
   const [role, setRole] = useState<RoleWorkerProfile>();
   useEffect(() => { let alive = true; if (!task.roleId) { setRole(undefined); return; } void window.rally.roleWorkers.getState().then(roles => { if (alive) setRole(roles.find(item => item.id === task.roleId)); }); return () => { alive = false; }; }, [task.roleId]);
@@ -54,6 +56,8 @@ export function TaskView({ task, onMention }: { task: Task; onMention: (t: Task)
 
           {/* transcript */}
           <div className="mt-7 flex flex-col gap-4">
+            {loading && !error && <div role="status" className="text-sm text-muted">正在加载任务详情…</div>}
+            {error && <div role="alert" className="text-sm text-muted">{error}<MdButton size="xs" variant="surface" onClick={reload}>重试</MdButton></div>}
             {browsers.map(browser => <AgentBrowserCard key={browser.id} browser={browser} />)}
             {task.messages.map((m, i) => {
               if (m.role === "assistant") return <motion.div key={m.message.id} className=" min-w-0" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>

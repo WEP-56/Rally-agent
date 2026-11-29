@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CloudMirror } from "../../src/shared/cloud-state.ts";
+import { CloudMirror, taskEventSummary } from "../../src/shared/cloud-state.ts";
+import { taskBoardSummary } from "../../src/shared/task.ts";
 import { IpcChannel as C, IpcEvent as E } from "../../src/shared/ipc.ts";
 
 const chat = { messages: [], header: { activity: null, showCompact: false, showNewConversation: false }, conversation: { id: "first", at: 1 }, busy: false, model: null, thinkingLevel: null, thinkingLevels: [], notice: null };
@@ -70,4 +71,58 @@ test("cache excludes credential inputs and raw provider keys", () => {
   assert.ok(!mirror.encode().includes("secret"));
   mirror.remember(C.modelsState, { providers: [{ apiKey: "已保存:reference" }] });
   assert.ok(mirror.encode().includes("已保存:reference"));
+});
+
+test("an oversized task domain no longer evicts a usable chat preview", () => {
+  const mirror = create();
+  mirror.remember(C.tasksState, { ...board, tasks: [{ id: "T-1", assistantMessages: [{ text: "x".repeat(5 * 1024 * 1024) }] }] });
+  const restored = new CloudMirror("http://server:4711", "instance-a");
+  assert.equal(restored.restore(mirror.encode()), true);
+  assert.equal(restored.preview, true);
+  assert.equal(restored.complete, false);
+  assert.equal(restored.epoch, "");
+  assert.equal(restored.seq, 0);
+  assert.deepEqual(restored.read(C.chatState), chat);
+  assert.equal(restored.read(C.tasksState), undefined);
+});
+
+test("previous-version caches still paint chat but request a fresh summary snapshot", () => {
+  const record = JSON.parse(create().encode());
+  record.version = 1;
+  const restored = new CloudMirror("http://server:4711", "instance-a");
+  assert.equal(restored.restore(JSON.stringify(record)), true);
+  assert.equal(restored.preview, true);
+  assert.equal(restored.epoch, "");
+  assert.equal(restored.seq, 0);
+  assert.deepEqual(restored.read(C.chatState), chat);
+});
+
+test("summary snapshots and updates preserve chat decisions without retaining task transcripts", () => {
+  const task = {
+    id: "T-1", title: "Task", updatedAt: 1,
+    approval: { state: "pending" }, quotes: [{ messageId: "#1", text: "user request" }],
+    gates: [{ id: "G-1", summary: "confirm before writing" }],
+    attention: { id: "Q-1", question: "Which file?", escalatedAt: 1 },
+    assistantMessages: [{ text: "x".repeat(5 * 1024 * 1024) }],
+    toolCalls: [{ output: "full tool result" }], changedFiles: ["/file"],
+    jobs: [{ output: "job result" }], services: [{ id: "service" }], inputs: [{ body: "task input" }],
+  };
+  const full = { ...board, tasks: [task], questions: [{ taskId: task.id, question: task.attention }] };
+  const summary = taskBoardSummary(full);
+  assert.ok(JSON.stringify(summary).length < 1500);
+  assert.equal(summary.tasks[0].detailsDeferred, true);
+  for (const field of ["approval", "quotes", "gates", "attention"]) assert.deepEqual(summary.tasks[0][field], task[field]);
+  assert.deepEqual(summary.questions, full.questions);
+  assert.equal(full.tasks[0].assistantMessages[0].text.length, 5 * 1024 * 1024);
+  const mirror = create();
+  mirror.apply({ epoch: "runtime-1", seq: 11, events: [{ channel: E.task, data: taskEventSummary({ type: "snapshot", board: full }) }] });
+  const restored = new CloudMirror("http://server:4711", "instance-a");
+  assert.equal(restored.restore(mirror.encode()), true);
+  assert.equal(restored.complete, true);
+  assert.equal(restored.seq, 11);
+  restored.apply({ epoch: "runtime-1", seq: 12, events: [{ channel: E.task, data: taskEventSummary({ type: "task", task: { ...task, title: "Updated" } }) }] });
+  assert.equal(restored.read(C.tasksState).tasks[0].title, "Updated");
+  assert.equal(restored.read(C.tasksState).tasks[0].assistantMessages, undefined);
+  restored.apply({ epoch: "runtime-1", seq: 13, events: [{ channel: E.task, data: taskEventSummary({ type: "deleted", taskId: task.id, board }) }] });
+  assert.deepEqual(restored.read(C.tasksState).tasks, []);
 });

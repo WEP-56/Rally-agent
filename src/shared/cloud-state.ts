@@ -1,10 +1,18 @@
 import { IpcChannel as C, IpcEvent, type ChatEvent, type ChatState, type TaskEvent } from "./ipc.ts";
-import { questionViews, type TaskBoard } from "./task.ts";
+import { questionViews, taskBoardSummary, taskSummary, type TaskBoard } from "./task.ts";
 
 export interface CloudEvents {
 	epoch: string;
 	seq: number;
+	/** Present on servers that support waiting for new events instead of short polling. */
+	waitMs?: number;
 	events: { channel: string; data: unknown }[];
+}
+
+export function taskEventSummary(event: TaskEvent): TaskEvent {
+	return event.type === "task"
+		? { ...event, task: taskSummary(event.task) }
+		: { ...event, board: taskBoardSummary(event.board) };
 }
 
 export function applyChat(state: ChatState, event: ChatEvent): ChatState {
@@ -61,6 +69,9 @@ export class CloudMirror {
 	get complete(): boolean {
 		return snapshotChannels.every((channel) => Object.hasOwn(this.states, channel));
 	}
+	get preview(): boolean {
+		return Object.hasOwn(this.states, C.chatState) && Object.hasOwn(this.states, C.identityState);
+	}
 	read<T>(channel: string): T | undefined {
 		return this.states[channel === C.identityInitialize ? C.identityState : channel] as T | undefined;
 	}
@@ -96,15 +107,17 @@ export class CloudMirror {
 	}
 	encode(): string {
 		let states = this.states;
-		let record = JSON.stringify({ version: 1, scope: this.scope, epoch: this.epoch, seq: this.seq, states });
+		let record = JSON.stringify({ version: 2, scope: this.scope, epoch: this.epoch, seq: this.seq, states });
 		if (record.length > limit) {
-			// Keep the small identity/preferences preview, but discard the cursor with the large history.
-			states = Object.fromEntries(
-				[C.identityState, C.memoryState]
-					.filter((key) => Object.hasOwn(this.states, key))
-					.map((key) => [key, this.states[key]]),
-			);
-			record = JSON.stringify({ version: 1, scope: this.scope, epoch: "", seq: 0, states });
+			// A large domain must not evict the chat preview too. Partial state cannot resume a cursor.
+			states = {};
+			for (const key of [C.identityState, C.chatState, C.workspaceState, C.servicesState, C.memoryState, C.modelsState, C.tasksState]) {
+				if (!Object.hasOwn(this.states, key)) continue;
+				states[key] = this.states[key];
+				const candidate = JSON.stringify({ version: 2, scope: this.scope, epoch: "", seq: 0, states });
+				if (candidate.length > limit) delete states[key];
+			}
+			record = JSON.stringify({ version: 2, scope: this.scope, epoch: "", seq: 0, states });
 		}
 		return record.length <= limit ? record : "";
 	}
@@ -113,7 +126,7 @@ export class CloudMirror {
 			if (typeof text !== "string" || text.length > limit) return false;
 			const value = JSON.parse(text);
 			if (
-				value.version !== 1 ||
+				(value.version !== 1 && value.version !== 2) ||
 				value.scope !== this.scope ||
 				typeof value.epoch !== "string" ||
 				!Number.isSafeInteger(value.seq) ||
@@ -136,7 +149,8 @@ export class CloudMirror {
 			)
 				return false;
 			for (const [key, state] of Object.entries(value.states)) this.remember(key, state);
-			if (this.complete) {
+			// Keep an older client's preview, but refresh its full task board with the new representation.
+			if (this.complete && value.version === 2) {
 				this.epoch = value.epoch;
 				this.seq = value.seq;
 			}

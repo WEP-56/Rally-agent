@@ -162,6 +162,7 @@ export const IpcChannel = {
 	chatReset: "chat:reset",
 	chatNewConversation: "chat:newConversation",
 	tasksState: "tasks:state",
+	tasksDetail: "tasks:detail",
 	tasksApprove: "tasks:approve",
 	tasksCancel: "tasks:cancel",
 	tasksArchive: "tasks:archive",
@@ -309,6 +310,7 @@ export type TaskEvent = { type: "snapshot"; board: TaskBoard } | { type: "task";
 /** Task board and explicit user actions, including selected and typed question answers. */
 export interface TasksApi {
 	getState(): Promise<TaskBoard>;
+	getDetail(taskId: string): Promise<TaskView>;
 	/** The user's explicit click on a dispatch card; no quote needed (docs 01 §4.1). */
 	approve(taskId: string): Promise<TaskBoard>;
 	cancel(taskId: string): Promise<TaskBoard>;

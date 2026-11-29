@@ -476,6 +476,7 @@ export default function App() {
                 <div className="rally-panel-frame min-w-0 flex-1 overflow-hidden rounded-[26px]">
                   <div className="h-full" style={{ minWidth: "min(330px, 100%)" }}>
                     <RightPanel
+                      taskVisible={view === "main" && rightOpen && onboarded}
                       onCollapse={() => setRightOpen(false)}
 					  visible={view === "main" && rightOpen && !palette && !dragging && !panelAnimating && onboarded}
                       tabs={tabs}

@@ -44,6 +44,7 @@ export type TaskMsg =
   | { role: "tools"; steps: ToolStep[] };
 
 export interface Task {
+	detailsDeferred?: boolean;
 	schedule?: { id: string; dueAt: number };
 	roleId?: string;
 	archivedAt?: number;

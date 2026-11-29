@@ -192,6 +192,7 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 		},
 		tasks: {
 			getState: () => ipcRenderer.invoke(IpcChannel.tasksState),
+			getDetail: (taskId) => ipcRenderer.invoke(IpcChannel.tasksDetail, taskId),
 			approve: (taskId) => ipcRenderer.invoke(IpcChannel.tasksApprove, taskId),
 			cancel: (taskId) => ipcRenderer.invoke(IpcChannel.tasksCancel, taskId),
 			archive: (taskId, archived) => ipcRenderer.invoke(IpcChannel.tasksArchive, taskId, archived),

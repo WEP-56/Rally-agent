@@ -17,7 +17,7 @@ import type {
 	TaskAccess,
 	TaskUsage,
 } from "../../shared/task.ts";
-import { canArchiveTask, questionViews, taskView } from "../../shared/task.ts";
+import { canArchiveTask, questionViews, taskSummary, taskView } from "../../shared/task.ts";
 import type { ToolCall } from "../../shared/tools.ts";
 import type { AssistantMessageView } from "../../shared/conversation.ts";
 import type { ResourceRef } from "../../shared/resources.ts";
@@ -150,14 +150,19 @@ export class TaskStore {
 		this.commit(task, "external_action");
 	}
 
-	board(active: number, limit: number, now = Date.now()): TaskBoard {
+	board(active: number, limit: number, now = Date.now(), includeDetails = true): TaskBoard {
 		const open = this.list().filter((task) => !task.ended && task.archivedAt === undefined);
 		const archived = this.list().filter(task => task.archivedAt !== undefined);
 		const ended = this.list()
 			.filter((task) => task.ended && task.archivedAt === undefined)
 			.sort((a, b) => b.updatedAt - a.updatedAt || Number(b.id.slice(2)) - Number(a.id.slice(2)))
 			.slice(0, 20);
-		return { tasks: [...open, ...ended, ...archived].map((task) => this.view(task, now)), questions: this.list().flatMap(questionViews), active, limit, autoApprove: false };
+		return {
+			tasks: [...open, ...ended, ...archived].map((task) =>
+				includeDetails ? this.view(task, now) : taskSummary(taskView(task, now))),
+			questions: this.list().flatMap(questionViews),
+			active, limit, autoApprove: false,
+		};
 	}
 
 	archive(taskId: string, archived: boolean): void {

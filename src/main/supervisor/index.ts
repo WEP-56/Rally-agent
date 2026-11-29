@@ -392,8 +392,8 @@ export class Supervisor {
 		this.events.append("user_seen", {});
 	}
 
-	board(): TaskBoard {
-		return { ...this.store.board(this.workers.streamingCount(), this.scheduler.limit), autoApprove: this.autoApprove };
+	board(includeDetails = true): TaskBoard {
+		return { ...this.store.board(this.workers.streamingCount(), this.scheduler.limit, Date.now(), includeDetails), autoApprove: this.autoApprove };
 	}
 
 	archive(taskId: string, archived: boolean): TaskBoard {

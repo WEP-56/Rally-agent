@@ -127,6 +127,9 @@ for (const platform of ['android', 'desktop']) test(`${platform} warm cloud star
     assert.match(identity()?.textContent ?? '', /Saved identity/);
     await setTimeout(50);
     assert.equal(window.document.getElementById('startup').style.display, 'none');
+    assert.doesNotMatch(window.document.getElementById('root').textContent, /当前显示本机缓存/, 'brief reconnections should not flash the warning bar');
+    const offlineDeadline = Date.now() + 2500;
+    while (!window.document.getElementById('root').textContent.includes('当前显示本机缓存') && Date.now() < offlineDeadline) await setTimeout(10);
     assert.match(window.document.getElementById('root').textContent, /当前显示本机缓存/);
     const poll = calls.find(call => call.route === 'events');
     assert.equal(poll.packet.epoch, 'saved-runtime');

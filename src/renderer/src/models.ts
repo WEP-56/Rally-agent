@@ -47,7 +47,7 @@ export function useModels(): ModelsController {
 		listeners.add(listener);
 		const changed = (event: Event) => { if ((event as CustomEvent<string>).detail === "models") void reload().catch(() => {}); };
 		window.addEventListener("rally-configuration", changed);
-		if (cache === null) {
+		if (cache === null || window.runtime?.mode === "cloud") {
 			void reload().catch((error: unknown) => console.error("models.getState failed", error));
 		}
 		return () => {

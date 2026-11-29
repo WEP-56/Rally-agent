@@ -150,6 +150,8 @@ export interface Task {
 }
 
 export interface TaskView {
+	/** The cloud board omits transcripts and file/tool details until this task is opened. */
+	detailsDeferred?: boolean;
 	schedule?: Task["schedule"];
 	inputs?: TaskInput[];
 	durationMs: number;
@@ -209,6 +211,16 @@ export interface TaskBoard {
 	active: number;
 	limit: number;
 	autoApprove: boolean;
+}
+
+/** Keep everything needed by chat approvals, questions, mentions and task cards. */
+export function taskSummary(view: TaskView): TaskView {
+	const { assistantMessages, toolCalls, changedFiles, jobs, services, inputs, ...summary } = view;
+	return { ...summary, detailsDeferred: true };
+}
+
+export function taskBoardSummary(board: TaskBoard): TaskBoard {
+	return { ...board, tasks: board.tasks.map(taskSummary) };
 }
 
 export interface TaskQuestionView {

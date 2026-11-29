@@ -18,6 +18,7 @@
 | [Worker 闲置恢复说明](Prompt/worker-inactivity.md) | 暂停任务接续时的一次性提示词 |
 | [自我管理 Skill 描述](Prompt/self-management.md) | 配置请求的路由摘要与外部执行器复用说明 |
 | [发布指南](发布指南.md) | 构建、签名与发布 |
+| [Linux 服务端](../deploy/linux/README.md) | 部署、客户端同步、代理与运行维护 |
 | [0.5.6 发布说明](发布说明-0.5.6.md) | 漏洞修复与稳定性更新 |
 | [0.5.5 发布说明](发布说明-0.5.5.md) | 上一版面向用户的更新内容 |
 | [官网源码](pages/) | GitHub Pages 官网，版本号取根 package.json |

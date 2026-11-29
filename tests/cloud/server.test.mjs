@@ -7,11 +7,23 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { newKey } from "../../src/main/cloud/access.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { resolveRallyPaths, ensureRallyDirs } from "../../src/main/paths.ts";
+import { EventLog } from "../../src/main/supervisor/event-log.ts";
+import { TaskStore } from "../../src/main/supervisor/task-store.ts";
 
 // Empty HOME and an allowlisted environment: no inherited provider credentials or paid requests.
 test("two devices share the cloud runtime; secrets, conflicts, retries, restart and revocation", { timeout: 90000 }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "rally-test-")), key = newKey(), children = [];
 	writeFileSync(join(dir, "admin.key"), key); writeFileSync(join(dir, "vault.key"), newKey());
+	const paths = resolveRallyPaths(dir); ensureRallyDirs(paths);
+	const events = new EventLog(paths.eventsFile);
+	const store = new TaskStore(events, paths.workspaceDir, () => {});
+	const fixture = store.create({ title: "Deferred task", cwd: paths.workspaceDir, quotes: [], scope: [], dependsOn: [], mode: "readonly", autoApprove: false }).task;
+	const transcript = "full task transcript ".repeat(5000);
+	store.recordAssistant(fixture.id, { id: "assistant-1", runId: "fixture", at: 1, text: transcript, blocks: [{ type: "text", text: transcript }], streaming: false }, true);
+	store.recordTool(fixture.id, { id: "tool-1", name: "read", input: "file", output: "complete tool result", status: "ok", startedAt: 1, endedAt: 2 });
+	events.close();
 	const socket = process.platform === "win32" ? "\\\\.\\pipe\\rally-test-" + randomUUID() : join(dir, "runtime.sock");
 	async function start(file, marker) {
 		const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, RALLY_SOCKET: socket, RALLY_CONTROL_DIR: dir, RALLY_CREDENTIALS_DIR: dir, RALLY_PORT: "0" };
@@ -62,6 +74,38 @@ test("two devices share the cloud runtime; secrets, conflicts, retries, restart 
 		assert.equal((await rpc(b, "identity:state")).name, "测试工位");
 		const [, snapshot] = await post("events", b.token, packet(b, undefined));
 		assert.ok(snapshot.events.some(event => event.data?.name === "测试工位"));
+		assert.equal(snapshot.events.find(event => event.channel === "task:event").data.board.tasks[0].assistantMessages[0].text, transcript);
+		const [, light] = await post("events", a.token, packet(a, undefined, [], { taskMode: "summary" }));
+		const lightTask = light.events.find(event => event.channel === "task:event").data.board.tasks[0];
+		assert.equal(lightTask.detailsDeferred, true);
+		assert.equal(lightTask.approval.state, "pending");
+		assert.equal(lightTask.assistantMessages, undefined);
+		assert.equal(lightTask.toolCalls, undefined);
+		assert.ok(JSON.stringify(light).length < JSON.stringify(snapshot).length / 10);
+		const [, lightBoard] = await post("rpc", a.token, packet(a, "tasks:state", [], { taskMode: "summary" }));
+		assert.equal(lightBoard.tasks[0].assistantMessages, undefined);
+		const detail = await rpc(a, "tasks:detail", fixture.id);
+		assert.equal(detail.assistantMessages[0].text, transcript);
+		assert.equal(detail.toolCalls[0].output, "complete tool result");
+		assert.equal(detail.detailsDeferred, undefined);
+		assert.equal((await post("rpc", a.token, packet(a, "tasks:detail", ["T-missing"])))[0], 400);
+		let settled = false;
+		const waiting = post("events", a.token, { ...packet(a), epoch: light.epoch, seq: light.seq, waitMs: 5000, taskMode: "summary" }).then(result => { settled = true; return result; });
+		await delay(80);
+		assert.equal(settled, false, "an idle client should wait rather than repeatedly poll");
+		const [, cancelled] = await post("rpc", b.token, packet(b, "tasks:cancel", [fixture.id], { taskMode: "summary" }));
+		assert.equal(cancelled.tasks[0].assistantMessages, undefined);
+		const [waitStatus, changed] = await waiting;
+		assert.equal(waitStatus, 200);
+		assert.equal(changed.waitMs, 5000);
+		const taskChange = changed.events.find(event => event.channel === "task:event");
+		assert.ok(taskChange);
+		assert.equal(taskChange.data.task.detailsDeferred, true);
+		assert.equal(taskChange.data.task.assistantMessages, undefined);
+		const idleStart = Date.now();
+		const [, idle] = await post("events", a.token, { ...packet(a), epoch: changed.epoch, seq: changed.seq, waitMs: 80 });
+		assert.ok(Date.now() - idleStart >= 60);
+		assert.deepEqual(idle.events, []);
 		const mcp = await rpc(a, "mcp:state");
 		const stored = await rpc(a, "mcp:save-server", "offline", JSON.stringify({ command: "never-run", env: { TOKEN: "private-example" }, enabled: false }), null, mcp.revision);
 		assert.ok(!JSON.stringify(stored).includes("private-example"));
@@ -107,7 +151,12 @@ test("two devices share the cloud runtime; secrets, conflicts, retries, restart 
 		assert.ok(restored.events.some(e => e.channel === "chat:event" && e.data.type === "snapshot"));
 		assert.ok(Array.isArray((await rpc(b, "tasks:state")).tasks));
 		const [, status] = await post("admin", key, { action: "status" });
+		const [, current] = await post("events", b.token, packet(b));
+		const revokedWait = post("events", b.token, { ...packet(b), epoch: current.epoch, seq: current.seq, waitMs: 5000 })
+			.then(([code]) => code, () => 0);
+		await delay(40);
 		await post("admin", key, { action: "revoke", id: status.devices.find(d => d.name === "手机").id });
+		assert.ok([0, 401].includes(await Promise.race([revokedWait, delay(1500).then(() => "timeout")])), "revocation closes waiting event requests immediately");
 		assert.equal((await post("events", b.token, {}))[0], 401);
 		assert.equal((await rpc(a, "identity:state")).name, "测试工位");
 		await post("admin", key, { action: "pairing", enabled: false });

@@ -71,6 +71,7 @@ function Launcher({ onPick, tasks }: { onPick: (k: NewKind) => void; tasks: Task
 
 export function RightPanel({
 	visible = true,
+	taskVisible = visible,
   tabs,
   active,
   setActive,
@@ -82,6 +83,7 @@ export function RightPanel({
   onCollapse,
 }: {
 	visible?: boolean;
+	taskVisible?: boolean;
   tabs: Tab[];
   active: string | null;
   setActive: (id: string) => void;
@@ -177,7 +179,7 @@ export function RightPanel({
               {t.kind === "workstation" && <Workstation tasks={tasks} visible={visible && t.id === active && !drawer} />}
               {t.kind === "connections" && <ConnectionsView visible={visible && t.id === active} />}
               {t.kind === "resource" && t.resource && <ResourceView resource={t.resource} visible={visible && t.id === active} />}
-              {t.kind === "task" && task && <TaskView task={task} onMention={onMention} />}
+              {t.kind === "task" && task && <TaskView task={task} onMention={onMention} visible={taskVisible && t.id === active && !drawer} />}
               {t.kind === "browser" && <BrowserView id={t.id} visible={visible && t.id === active && !drawer} initialUrl={t.url} onTitle={(s) => renameTab(t.id, s)} />}
               {t.kind === "agent-browser" && t.browserId && <AgentBrowserView id={t.browserId} visible={visible && t.id === active && !drawer} onClose={() => closeTab(t.id)} />}
               {t.kind === "terminal" && <TerminalView id={t.id} taskId={t.taskId} visible={visible && t.id === active && !drawer} />}

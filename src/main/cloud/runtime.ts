@@ -11,7 +11,9 @@ import { failure, PublicError, readBody, reply } from "./http.ts";
 import { businessHandlers } from "../business.ts";
 import { Supervisor } from "../supervisor/index.ts";
 import { ensureRallyDirs, resolveRallyPaths } from "../paths.ts";
-import { IpcEvent, IpcChannel } from "../../shared/ipc.ts";
+import { IpcEvent, IpcChannel, type TaskEvent } from "../../shared/ipc.ts";
+import { taskEventSummary } from "../../shared/cloud-state.ts";
+import { taskBoardSummary, type TaskBoard } from "../../shared/task.ts";
 import { RESOURCE_COMMANDS, resourceBytes, resourceCommand } from "./resources.ts";
 
 process.umask(0o077);
@@ -25,11 +27,13 @@ const epoch = randomUUID();
 let seq = 0,
 	bytes = 0;
 const updates: { seq: number; channel: string; data: unknown; bytes: number }[] = [];
+const eventWaiters = new Set<() => void>();
 function emit(channel: string, data: unknown) {
 	const item = { seq: ++seq, channel, data, bytes: Buffer.byteLength(JSON.stringify(data)) };
 	updates.push(item);
 	bytes += item.bytes;
 	while (updates.length > 256 || bytes > 8 * 1024 * 1024) bytes -= updates.shift()!.bytes;
+	for (const wake of [...eventWaiters]) wake();
 }
 const supervisor = new Supervisor(paths, {
 	credentialVault: vault,
@@ -59,6 +63,10 @@ const methods = {
 };
 const socket = process.env.RALLY_SOCKET || "/run/rally-runtime/service.sock";
 const pending = new Set<Promise<unknown>>();
+const boardChannels = new Set<string>([
+	IpcChannel.tasksState, IpcChannel.tasksApprove, IpcChannel.tasksCancel, IpcChannel.tasksArchive,
+	IpcChannel.tasksDelete, IpcChannel.tasksAnswerOption, IpcChannel.tasksApprovalMode, IpcChannel.gateDecide,
+]);
 let stopping = false;
 const server = createServer(async (req, res) => {
 	try {
@@ -76,6 +84,24 @@ const server = createServer(async (req, res) => {
 			supervisor.agentBrowser.disconnect(body.device); reply(res, 200, null); return;
 		}
 		if (req.url === "/v1/events") {
+			const waitMs = typeof body.waitMs === "number" && Number.isFinite(body.waitMs)
+				? Math.min(25000, Math.max(0, body.waitMs)) : 0;
+			if (waitMs > 0 && body.epoch === epoch && body.seq === seq) {
+				await new Promise<void>((resolve) => {
+					const wake = () => {
+						clearTimeout(timeout);
+						eventWaiters.delete(wake);
+						res.off("close", wake);
+						resolve();
+					};
+					const timeout = setTimeout(wake, waitMs);
+					eventWaiters.add(wake);
+					res.once("close", wake);
+					if (res.destroyed) wake();
+				});
+			}
+			if (res.destroyed) return;
+			const summaries = body.taskMode === "summary";
 			const cursor = seq;
 			let events = updates.filter((e) => e.seq > Number(body.seq)).map(({ bytes: _bytes, ...event }) => event);
 			if (
@@ -86,13 +112,15 @@ const server = createServer(async (req, res) => {
 			) {
 				events = [
 					{ seq: cursor, channel: IpcEvent.chat, data: { type: "snapshot", state: supervisor.main.state() } },
-					{ seq: cursor, channel: IpcEvent.task, data: { type: "snapshot", board: supervisor.board() } },
+					{ seq: cursor, channel: IpcEvent.task, data: { type: "snapshot", board: supervisor.board(!summaries) } },
 					{ seq: cursor, channel: IpcEvent.workspace, data: supervisor.workspace.state() },
 					{ seq: cursor, channel: IpcEvent.identity, data: supervisor.identity.state() },
 					{ seq: cursor, channel: IpcEvent.services, data: supervisor.services.state() },
 				];
 			}
-			reply(res, 200, { epoch, seq: cursor, events });
+			if (summaries) events = events.map(event => event.channel === IpcEvent.task
+				? { ...event, data: taskEventSummary(event.data as TaskEvent) } : event);
+			reply(res, 200, { epoch, seq: cursor, events, waitMs });
 			return;
 		}
 		if (
@@ -110,6 +138,7 @@ const server = createServer(async (req, res) => {
 							supervisor.main.send(typeof args[0] === "string" ? args[0] : "", args[1] as string[] | undefined, String(body.device), String(body.requestId)),
 						true,
 					)
+					: channel === IpcChannel.tasksState && body.taskMode === "summary" ? supervisor.board(false)
 					: AGENT_BROWSER_COMMANDS.has(channel) ? browserCommand(supervisor.agentBrowser, String(body.device ?? ""), channel, args)
 					: RESOURCE_COMMANDS.has(channel) ? resourceCommand(supervisor.resources, String(body.device ?? ""), channel, args)
 					: Reflect.apply(methods[channel as keyof typeof methods], undefined, args),
@@ -123,7 +152,8 @@ const server = createServer(async (req, res) => {
 				channel !== IpcChannel.modelsFetch
 			)
 				emit("cloud:configuration", { domain: channel.split(":")[0] });
-			reply(res, 200, result);
+			reply(res, 200, body.taskMode === "summary" && boardChannels.has(channel)
+				? taskBoardSummary(result as TaskBoard) : result);
 		} finally {
 			pending.delete(call);
 		}

@@ -118,6 +118,9 @@ export async function connect() {
 	let online = false,
 		stopped = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let polling = false;
+	let refreshRequested = false;
+	let pollDelay = 900;
 	let submission: { text: string; id: string } | undefined;
 	const nativeWindow = window.rallyLocal?.window;
 	const stopWindow = nativeWindow?.onMaximizedChange((value) => {
@@ -140,23 +143,27 @@ export async function connect() {
 		stopDownloads?.();
 		stopBrowser?.();
 		window.removeEventListener("rally-resource-save", androidProgress);
+		window.removeEventListener("focus", wake);
+		window.removeEventListener("online", wake);
+		document.removeEventListener("visibilitychange", wake);
 		listeners.clear();
 	};
 	const inflight = new Map<string, Promise<unknown>>();
 	async function rpc<T>(channel: string, args: unknown[] = [], requestId?: string): Promise<T> {
 		// All mounted settings/picker consumers share a read in flight.
-		const read = channel.endsWith(":state") && args.length === 0;
-		if (read && inflight.has(channel)) return inflight.get(channel) as Promise<T>;
-		const call = bridge!.request<T>("rpc", { channel, args, requestId });
-		if (read) inflight.set(channel, call);
+		const read = (channel.endsWith(":state") && args.length === 0) || channel === C.tasksDetail;
+		const key = JSON.stringify([channel, args]);
+		if (read && inflight.has(key)) return inflight.get(key) as Promise<T>;
+		const call = bridge!.request<T>("rpc", { channel, args, requestId, taskMode: "summary" });
+		if (read) inflight.set(key, call);
 		try {
 			const result = await call;
 			if (stopped) throw Error("连接已切换");
 			mirror.remember(channel, result);
-			if (read) saveCloudCache();
+			if (read && channel !== C.tasksDetail) saveCloudCache();
 			return result;
 		} finally {
-			if (read && inflight.get(channel) === call) inflight.delete(channel);
+			if (read && inflight.get(key) === call) inflight.delete(key);
 		}
 	}
 	window.rally = createApi({
@@ -220,11 +227,15 @@ export async function connect() {
 		},
 	});
 	async function poll() {
-		const result = await bridge!.request<CloudEvents>("events", { epoch: mirror.epoch, seq: mirror.seq });
+		const result = await bridge!.request<CloudEvents>("events", {
+			epoch: mirror.epoch, seq: mirror.seq, taskMode: "summary", waitMs: online ? 25000 : 0,
+		});
 		if (stopped) return;
 		if (!Array.isArray(result.events) || typeof result.epoch !== "string" || !Number.isSafeInteger(result.seq))
 			throw Error("服务器事件响应无效");
 		const recovered = !online;
+		// Older servers ignore waitMs; retain their polling interval rather than spin.
+		pollDelay = typeof result.waitMs === "number" ? (result.events.length ? 100 : 0) : 900;
 		mirror.apply(result);
 		if (result.events.length) saveCloudCache();
 		connected = online = true;
@@ -237,29 +248,41 @@ export async function connect() {
 			}
 			for (const cb of listeners.get(event.channel) ?? []) cb(null, event.data as never);
 		}
-		window.dispatchEvent(new CustomEvent("rally-network", { detail: true }));
 		if (recovered) {
+			window.dispatchEvent(new CustomEvent("rally-network", { detail: true }));
 			void rpc(C.userSeen).catch(error => console.error("用户在线信号失败", error));
 			window.dispatchEvent(new CustomEvent("rally-configuration", { detail: "models" }));
 			window.dispatchEvent(new CustomEvent("rally-configuration", { detail: "memory" }));
 		}
 	}
-	if (!mirror.complete) {
+	if (!mirror.preview) {
 		await poll();
-		await Promise.allSettled([rpc(C.modelsState), rpc(C.memoryState)]);
 	}
 	const loop = async () => {
-		if (stopped) return;
+		if (stopped || polling) return;
+		clearTimeout(timer);
+		polling = true;
+		refreshRequested = false;
 		try {
 			await poll();
 		} catch (error) {
 			if (stopped) return;
 			connected = online = false;
 			window.dispatchEvent(new CustomEvent("rally-network", { detail: false }));
+		} finally {
+			polling = false;
+			if (!stopped) timer = setTimeout(loop, refreshRequested ? 0 : online ? pollDelay : 3000);
 		}
-		if (!stopped) timer = setTimeout(loop, online ? 900 : 3000);
 	};
+	function wake() {
+		if (stopped || document.hidden) return;
+		if (polling) { refreshRequested = true; return; }
+		void loop();
+	}
+	window.addEventListener("focus", wake);
+	window.addEventListener("online", wake);
+	document.addEventListener("visibilitychange", wake);
 	// A cached start paints immediately; writes stay disabled until the server validates this device.
-	timer = setTimeout(loop, online ? 900 : 0);
+	timer = setTimeout(loop, online ? pollDelay : 0);
 	return state;
 }
