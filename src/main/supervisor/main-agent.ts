@@ -170,7 +170,7 @@ export class MainAgent {
 	}
 
 	search(params: ChatSearchParams) {
-		const result = searchChat(this.searchHistory().filter(line => line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled"), params);
+		const result = searchChat(this.history().filter(line => line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled"), params);
 		return { ...result, messages: result.messages.map(message => ({ ...message,
 			quotable: this.quote({ id: message.id }) !== null,
 			...(Buffer.byteLength(message.text, "utf8") > 16 * 1024 ? {
@@ -181,18 +181,20 @@ export class MainAgent {
 	}
 
 	/**
-	 * chat_search reads the whole retained history, not just the current conversation: chat_reset clears the
-	 * conversation for the UI and the context, but memory source IDs and older authorizations must stay readable.
+	 * Retained history for search and memory upkeep. A new conversation clears the UI/model context,
+	 * not this record. Latest events replace earlier delivery/tool updates under the same message ID.
 	 */
-	private searchHistory(): ChatLine[] {
+	history(since = -Infinity, until = Infinity): ChatLine[] {
 		const lines = new Map<number, ChatLine>();
 		for (const event of this.events.all()) {
 			if (event.kind !== "chat_message") continue;
+			const at = Number(event.data.at ?? event.at);
+			if (at < since || at > until) continue;
 			const line = chatLineFromEvent(event);
 			if (line) lines.set(Number(line.id.slice(1)), line);
 		}
 		// Live lines carry delivery and attachment updates that the last append may not hold yet.
-		for (const line of this.messages) lines.set(Number(line.id.slice(1)), line);
+		for (const line of this.messages) if (line.at >= since && line.at <= until) lines.set(Number(line.id.slice(1)), line);
 		return [...lines.values()].sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
 	}
 

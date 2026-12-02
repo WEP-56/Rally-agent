@@ -39,8 +39,12 @@ export interface CoachOptions {
 	audit: AuditLog;
 	processes: ProcessRegistry;
 	agentDir: string;
-	/** Current main conversation, oldest first. */
+	/** Current main conversation for ideas, oldest first. */
 	messages(): ChatLine[];
+	/** Retained conversations within the inclusive time range, deduplicated by message ID. */
+	history(since: number, until: number): ChatLine[];
+	/** User activity survives main-conversation resets. */
+	lastUserAt(): number;
 	mainBusy(): boolean;
 	tasks(): Task[];
 	schedules(): ScheduledTask[];
@@ -102,22 +106,23 @@ export class Coach {
 		const settings = this.options.settings();
 		if (this.disposed || !settings.enabled || !settings.model) return;
 		const now = this.now();
-		const lines = this.options.messages();
-		const lastUserAt = lines.findLast(line => line.role === "user")?.at ?? 0;
+		const lastUserAt = this.options.lastUserAt();
 		if (this.options.mainBusy() || now - lastUserAt < SETTLE) return;
 		const quiet = inWindow(now, settings.quietStart, settings.quietEnd);
 		const lastMemory = this.lastRun("memory")?.at ?? 0;
 		if ((quiet && lastMemory < windowStart(now, settings.quietStart)) || now - lastMemory > DAY) {
-			await this.memoryRun(lines, now);
+			await this.memoryRun(now);
+			const lines = conversationLines(this.options.messages());
 			if (!this.disposed && !this.interrupted && !this.options.mainBusy() && this.options.settings().enabled && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
 			return;
 		}
 		// The second idea of the day lands at an unplanned daytime moment, about four hours apart on average.
+		const lines = conversationLines(this.options.messages());
 		if (settings.ideasPerDay === 2 && !quiet && now - (this.lastRun("idea")?.at ?? 0) > 4 * HOUR && this.random() < 1 / 240 && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
 	}
 
-	private lastRun(kind: "memory" | "idea", result?: string) {
-		return this.options.events.ofKind("coach_run").findLast(event => event.data.kind === kind && (!result || event.data.result === result));
+	private lastRun(kind: "memory" | "idea") {
+		return this.options.events.ofKind("coach_run").findLast(event => event.data.kind === kind);
 	}
 
 	private ideaAllowed(settings: CoachSettings, lines: ChatLine[], now: number): boolean {
@@ -128,17 +133,25 @@ export class Coach {
 		return raised === undefined || lines.some(line => line.role === "user" && line.at > raised) || this.options.events.ofKind("user_seen").some(event => event.at > raised);
 	}
 
-	private async memoryRun(lines: ChatLine[], now: number): Promise<void> {
+	private async memoryRun(now: number): Promise<void> {
 		const { memory, events } = this.options;
-		const since = Math.max(this.lastRun("memory", "ok")?.at ?? 0, now - LOOKBACK);
-		if (!lines.some(line => line.role === "user" && line.at > since)) { events.append("coach_run", { kind: "memory", result: "skipped" }); return; }
+		const since = now - DAY;
+		const lines = conversationLines(this.options.history(since, now));
+		const range = { inputSince: since, inputUntil: now, messageCount: lines.length };
+		if (!lines.some(line => line.role === "user")) { events.append("coach_run", { kind: "memory", result: "skipped", ...range }); return; }
+		// Review the complete rolling window, including overlap with a previous pass. A prior
+		// success may have covered only one conversation; it is not a global history cursor.
+		const batches: string[][] = [[]];
+		let size = 0;
+		for (const row of transcriptRows(lines, since, now)) {
+			if (size + row.length + 1 > TRANSCRIPT_CHARS && batches.at(-1)!.length) { batches.push([]); size = 0; }
+			batches.at(-1)!.push(row); size += row.length + 1;
+		}
 		const backup = memory.backup(now);
+		const summaries: string[] = [];
+		const batchUsage: ReturnType<AgentSession["getSessionStats"]>[] = [];
 		try {
-			const input = [
-				clock(now),
-				`Notebook directory: ${memory.dir}\nByte budgets: ${MEMORY_FILE_KEYS.map(key => `${MEMORY_FILES[key].name} ${MEMORY_FILES[key].budget} (leave at or below ${Math.floor(MEMORY_FILES[key].budget * UPKEEP_SHARE)})`).join(", ")}`,
-				memory.context(),
-				`## Conversation since the last pass\n${transcript(lines, since)}`,
+			const background = [
 				`## Tasks in this period\n${taskDigest(this.options.tasks().filter(task => task.createdAt > since || (task.ended?.at ?? 0) > since))}`,
 				`## Scheduled plans\n${scheduleDigest(this.options.schedules())}`,
 				`## Schedule changes (bounded summaries)\n${clipText(JSON.stringify(events.ofKind("schedule_changed").filter(event => event.at > since).slice(-50).map(event => {
@@ -147,21 +160,36 @@ export class Coach {
 						title: plan?.title, timing: plan?.timing, enabled: plan?.enabled };
 				})), 8000)}`,
 			].join("\n\n");
-			const summary = await this.run(COACH_MEMORY_PROMPT, input, memory.dir, memoryTools(memory.dir, this.options));
-			if (this.interrupted) throw new Error("Coach interrupted");
-			memory.verify();
+			for (const [index, batch] of batches.entries()) {
+				if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
+				const input = [
+					clock(now),
+					`Review all conversations from ${stamp(since)} to ${stamp(now)} (the last 24 hours). Part ${index + 1} of ${batches.length}, oldest first. The notebook includes earlier parts; reconcile entries without duplicating them.`,
+					`Notebook directory: ${memory.dir}\nByte budgets: ${MEMORY_FILE_KEYS.map(key => `${MEMORY_FILES[key].name} ${MEMORY_FILES[key].budget} (leave at or below ${Math.floor(MEMORY_FILES[key].budget * UPKEEP_SHARE)})`).join(", ")}`,
+					memory.context(),
+					`## Conversations in the last 24 hours\n${batch.join("\n")}`,
+					background,
+				].join("\n\n");
+				try {
+					summaries.push(await this.run(COACH_MEMORY_PROMPT, input, memory.dir, memoryTools(memory.dir, this.options)));
+				} finally { if (this.usage) batchUsage.push(this.usage); }
+				if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
+				memory.verify();
+			}
+			const summary = summaries.join("\n\n");
 			writeFileSync(join(backup, "summary.txt"), summary);
 			events.append("memory_changed", { actor: "coach" });
-			events.append("coach_run", { kind: "memory", result: "ok", startedAt: now, endedAt: this.now(), model: this.options.settings().model, usage: this.usage, summary });
+			events.append("coach_run", { kind: "memory", result: "ok", startedAt: now, endedAt: this.now(), ...range, model: this.options.settings().model, usage: memoryUsage(batchUsage), summary: clipText(summary, 8000) });
 		} catch (error) {
 			memory.restore(backup);
-			events.append("coach_run", { kind: "memory", result: "failed", startedAt: now, endedAt: this.now(), model: this.options.settings().model, usage: this.usage, error: String(error).slice(0, 500) });
+			events.append("coach_run", { kind: "memory", result: "failed", startedAt: now, endedAt: this.now(), ...range, model: this.options.settings().model, usage: memoryUsage(batchUsage), error: String(error).slice(0, 500) });
 		}
 	}
 
 	private async ideaRun(lines: ChatLine[]): Promise<void> {
 		const { events, memory } = this.options;
 		const now = this.now();
+		const conversation = events.ofKind("chat_reset").at(-1)?.seq;
 		const tasks = this.options.tasks();
 		try {
 			const input = [
@@ -176,6 +204,11 @@ export class Coach {
 			].join("\n\n");
 			const reply = await this.run(COACH_IDEA_PROMPT, input, this.options.agentDir, []);
 			if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
+			// A conversation may have been replaced while the disposable idea session was running.
+			if (events.ofKind("chat_reset").at(-1)?.seq !== conversation) {
+				events.append("coach_run", { kind: "idea", result: "skipped", reason: "conversation_changed", startedAt: now, endedAt: this.now(), model: this.options.settings().model, usage: this.usage });
+				return;
+			}
 			const { idea, recap } = parseIdeas(reply, new Set(lines.map(line => line.id)), new Set(tasks.map(task => task.id)), Object.fromEntries(MEMORY_FILE_KEYS.map(key => [key, memory.read(key)])), new Set(this.options.schedules().map(plan => plan.id)));
 			if (idea) {
 				const evidence = idea.evidence.map(id => ({ id, preview: clipText(lines.find(line => line.id === id)?.text ?? "", 1000) }));
@@ -289,13 +322,45 @@ function windowStart(now: number, start: string): number {
 function stamp(at: number): string { return new Date(at).toLocaleString("sv-SE", { hour12: false }).slice(0, 16); }
 function clock(now: number): string { return `Current time: ${stamp(now)} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`; }
 
-/** Bound every line, including the last user message; previews never grant authorization. */
+/** Coaches read visible prose, never host notices, relay payloads, tools, reasoning or attachment bodies. */
+function conversationLines(lines: ChatLine[]): ChatLine[] {
+	return lines.flatMap(line => {
+		if ((line.role !== "user" && line.role !== "assistant") || line.streaming || line.relayId ||
+			line.delivery?.status === "queued" || line.delivery?.status === "cancelled") return [];
+		const text = line.role === "assistant" && line.blocks?.length
+			? line.blocks.flatMap(block => block.type === "text" ? [block.text] : []).join("") : line.text;
+		return text.trim() ? [{ id: line.id, role: line.role, at: line.at, text, streaming: false, source: line.source, replyTo: line.replyTo }] : [];
+	});
+}
+
+/** Bound individual previews without dropping whole conversations from the memory review. */
+function transcriptRows(lines: ChatLine[], since: number, until = Infinity): string[] {
+	return lines.filter(line => line.at >= since && line.at <= until)
+		.map(line => `[${line.id} ${stamp(line.at)} ${line.role}${line.source ? ` via ${line.source.platform}` : ""}${line.replyTo ? ` replyTo=${line.replyTo}` : ""}] ${clipText(line.text, line.role === "assistant" ? 1500 : 4000)}`);
+}
+
 function transcript(lines: ChatLine[], since: number): string {
-	const rows = lines.filter(line => line.at > since && (line.role === "user" || line.role === "assistant") && line.text.trim())
-		.map(line => `[${line.id} ${stamp(line.at)} ${line.role}${line.source ? ` via ${line.source.platform}` : ""}] ${clipText(line.text, line.role === "assistant" ? 1500 : 4000)}`);
+	const rows = transcriptRows(lines, since);
 	let size = rows.reduce((total, row) => total + row.length, 0);
 	while (size > TRANSCRIPT_CHARS && rows.length > 1) size -= rows.shift()!.length;
 	return rows.join("\n") || "(nothing)";
+}
+
+/** Keep ordinary usage fields while accounting for every disposable batch session. */
+function memoryUsage(batches: ReturnType<AgentSession["getSessionStats"]>[]) {
+	if (batches.length <= 1) return batches[0];
+	return {
+		sessionIds: batches.map(batch => batch.sessionId),
+		userMessages: batches.reduce((sum, batch) => sum + batch.userMessages, 0),
+		assistantMessages: batches.reduce((sum, batch) => sum + batch.assistantMessages, 0),
+		toolCalls: batches.reduce((sum, batch) => sum + batch.toolCalls, 0),
+		toolResults: batches.reduce((sum, batch) => sum + batch.toolResults, 0),
+		totalMessages: batches.reduce((sum, batch) => sum + batch.totalMessages, 0),
+		tokens: { input: batches.reduce((sum, batch) => sum + batch.tokens.input, 0), output: batches.reduce((sum, batch) => sum + batch.tokens.output, 0),
+			cacheRead: batches.reduce((sum, batch) => sum + batch.tokens.cacheRead, 0), cacheWrite: batches.reduce((sum, batch) => sum + batch.tokens.cacheWrite, 0),
+			total: batches.reduce((sum, batch) => sum + batch.tokens.total, 0) },
+		cost: batches.reduce((sum, batch) => sum + batch.cost, 0),
+	};
 }
 
 function taskDigest(tasks: Task[]): string {

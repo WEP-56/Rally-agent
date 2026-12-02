@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, getCurrentTools } from "@rally/ai";
+import { fauxAssistantMessage, fauxThinking, fauxText, fauxToolCall, getCurrentTools } from "@rally/ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureRallyDirs, resolveRallyPaths } from "../../../../src/main/paths.ts";
 import { Supervisor } from "../../../../src/main/supervisor/index.ts";
@@ -12,26 +12,34 @@ import { createHarness, getMessageText, type Harness } from "./harness.ts";
 describe("coach production sessions with offline provider", () => {
   const owned: { harness: Harness; supervisor: Supervisor }[] = [];
   afterEach(async () => {
-    for (const { harness, supervisor } of owned.splice(0)) { await supervisor.dispose(); harness.cleanup(); }
+    const sessions = owned.splice(0);
+    for (const { supervisor } of sessions) await supervisor.dispose();
+    for (const harness of new Set(sessions.map(session => session.harness))) harness.cleanup();
     vi.restoreAllMocks();
   });
   async function setup() {
+    let now = new Date(2026, 11, 2, 2, 0, 0).getTime();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     const harness = await createHarness({ provider: "coach-test", models: [{ id: "coach" }] });
     const paths = resolveRallyPaths(join(harness.tempDir, "home")); ensureRallyDirs(paths);
-    let now = new Date().setHours(3, 0, 0, 0) + 86400000;
-    const supervisor = new Supervisor(paths, { emitChat: () => {}, emitTask: () => {}, coachNow: () => now, coachRandom: () => 1 });
-    owned.push({ harness, supervisor });
-    await supervisor.models.save([{ id: "coach-test", name: "Offline", protocol: "messages", baseUrl: "http://localhost:0", apiKey: "faux", models: [defaultModel("coach")] }]);
-    const runtime = (await supervisor.models.whenReady())!;
-    runtime.registerProvider("coach-test", { api: harness.faux.api, apiKey: "faux", baseUrl: "http://localhost:0", models: harness.models.map(model => ({ ...model, type: "chat" as const })) });
-    supervisor.models.setActive({ provider: "coach-test", model: "coach", thinkingLevel: "off" });
-    await supervisor.start();
+    writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
+    const open = async () => {
+      const supervisor = new Supervisor(paths, { emitChat: () => {}, emitTask: () => {}, coachNow: () => now, coachRandom: () => 1 });
+      owned.push({ harness, supervisor });
+      await supervisor.models.save([{ id: "coach-test", name: "Offline", protocol: "messages", baseUrl: "http://localhost:0", apiKey: "faux", models: [defaultModel("coach")] }]);
+      const runtime = (await supervisor.models.whenReady())!;
+      runtime.registerProvider("coach-test", { api: harness.faux.api, apiKey: "faux", baseUrl: "http://localhost:0", models: harness.models.map(model => ({ ...model, type: "chat" as const })) });
+      supervisor.models.setActive({ provider: "coach-test", model: "coach", thinkingLevel: "off" });
+      await supervisor.start();
+      return supervisor;
+    };
+    const supervisor = await open();
     harness.setResponses([fauxAssistantMessage("收到")]);
     await supervisor.main.send("我在做 Rally，想看看界面还能怎样改善");
     await vi.waitFor(() => expect(supervisor.main.state().messages.some(line => line.text === "收到") && !supervisor.main.isBusy()).toBe(true));
-    vi.spyOn(Date, "now").mockImplementation(() => now);
+    now += 60 * 60000;
     supervisor.coachSettings.update({ enabled: true, model: { provider: "coach-test", model: "coach", thinkingLevel: "off" }, ideasPerDay: 0 });
-    return { supervisor, harness, paths, now, advance: (ms: number) => { now += ms; } };
+    return { supervisor, harness, paths, now, open, advance: (ms: number) => { now += ms; } };
   }
   it("persists validated settings", async () => {
     const { paths, supervisor } = await setup();
@@ -133,6 +141,156 @@ describe("coach production sessions with offline provider", () => {
     await vi.waitFor(() => expect(supervisor.main.state().messages.some(line => line.text === "新消息收到")).toBe(true));
     expect(readFileSync(join(paths.memoryDir, "USER.md"), "utf8")).toBe("before");
     expect(supervisor.events.ofKind("coach_run").at(-1)?.data.result).toBe("failed");
+  });
+  it("reviews all conversations in the last 24 hours after reset and restart, but ideas use the current conversation", async () => {
+    const { supervisor, harness, paths, now, open, advance } = await setup();
+    writeFileSync(join(paths.memoryDir, "USER.md"), "PERSISTED_MEMORY\n");
+    const oldLine = supervisor.main.state().messages.find(line => line.role === "user")!;
+    supervisor.events.append("chat_message", { n: 9000, role: "user", at: now - 25 * 60 * 60000, text: "OUTSIDE_24_HOURS" });
+    await supervisor.main.newConversation();
+    harness.setResponses([fauxAssistantMessage("new reply")]);
+    await supervisor.main.send("CURRENT_CONVERSATION_ONLY");
+    await vi.waitFor(() => expect(!supervisor.main.isBusy() && supervisor.main.state().messages.some(line => line.text === "new reply")).toBe(true));
+    advance(31 * 60000);
+    await supervisor.dispose();
+    const restarted = await open();
+    restarted.coachSettings.update({ ideasPerDay: 1 });
+    const inputs: string[] = [];
+    harness.setResponses([
+      context => { inputs.push(context.messages.map(getMessageText).join("\n")); return fauxAssistantMessage("no memory changes"); },
+      context => { inputs.push(context.messages.map(getMessageText).join("\n")); return fauxAssistantMessage(JSON.stringify({ ideas: [], recap: null })); },
+    ]);
+    await restarted.coach.tick();
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]).toContain(oldLine.text);
+    expect(inputs[0]).toContain("CURRENT_CONVERSATION_ONLY");
+    expect(inputs[0]).not.toContain("OUTSIDE_24_HOURS");
+    expect(inputs[1]).toContain("CURRENT_CONVERSATION_ONLY");
+    expect(inputs[1]).not.toContain(oldLine.text);
+    expect(inputs[1]).not.toContain("OUTSIDE_24_HOURS");
+    expect(restarted.main.quote({ id: oldLine.id })).toBeNull();
+    expect(restarted.main.search({ id: oldLine.id }).messages[0]).toMatchObject({ text: oldLine.text, quotable: false });
+    expect(restarted.events.ofKind("coach_run")[0].data).toMatchObject({ result: "ok", inputSince: now + 31 * 60000 - 86400000, inputUntil: now + 31 * 60000, messageCount: 4 });
+    expect(readFileSync(join(paths.memoryDir, "USER.md"), "utf8")).toBe("PERSISTED_MEMORY\n");
+  });
+  it("keeps the full rolling day even when a previous successful pass overlaps it", async () => {
+    const { supervisor, harness, advance } = await setup();
+    const oldText = supervisor.main.state().messages[0].text;
+    supervisor.events.append("coach_run", { kind: "memory", result: "ok" });
+    supervisor.coachSettings.update({ quietStart: "04:00" });
+    advance(2 * 60 * 60000);
+    await supervisor.main.newConversation();
+    let input = "";
+    harness.setResponses([context => { input = context.messages.map(getMessageText).join("\n"); return fauxAssistantMessage("reconciled"); }]);
+    await supervisor.coach.tick();
+    expect(input).toContain(oldText);
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data.result).toBe("ok");
+  });
+  it("preserves the 30 minute settle period across new conversations", async () => {
+    const { supervisor, harness, advance } = await setup();
+    harness.setResponses([fauxAssistantMessage("received recent input")]);
+    await supervisor.main.send("RECENT_INPUT_BEFORE_RESET");
+    await vi.waitFor(() => expect(!supervisor.main.isBusy() && supervisor.main.state().messages.some(line => line.text === "received recent input")).toBe(true));
+    await supervisor.main.newConversation();
+    const calls = harness.faux.state.callCount;
+    await supervisor.coach.tick();
+    expect(supervisor.events.ofKind("coach_run")).toHaveLength(0);
+    expect(harness.faux.state.callCount).toBe(calls);
+    advance(31 * 60000);
+    let input = "";
+    harness.setResponses([context => { input = context.messages.map(getMessageText).join("\n"); return fauxAssistantMessage("reviewed"); }]);
+    await supervisor.coach.tick();
+    expect(input).toContain("RECENT_INPUT_BEFORE_RESET");
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data.result).toBe("ok");
+  });
+  it("keeps only visible conversation prose, deduplicates event updates and excludes withdrawn input", async () => {
+    const { supervisor, harness, open, now, advance } = await setup();
+    harness.setResponses([
+      fauxAssistantMessage([fauxThinking("THINKING_NOISE"), fauxText("VISIBLE_COMMENTARY"), fauxToolCall("task_read", { view: "board" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("VISIBLE_FINAL_REPLY"),
+    ]);
+    await supervisor.main.send("VISIBLE_USER_REQUEST");
+    await vi.waitFor(() => expect(!supervisor.main.isBusy() && supervisor.main.state().messages.some(line => line.text === "VISIBLE_FINAL_REPLY")).toBe(true));
+    supervisor.main.addSystemLine("HOST_STATUS_NOISE");
+    supervisor.events.append("chat_message", { n: 9001, role: "assistant", at: now, text: "OUTDATED_DRAFT_NOISE" });
+    supervisor.events.append("chat_message", { n: 9001, role: "assistant", at: now, text: "INCORRECT_FLATTENED_NOISE", blocks: [
+      { type: "text", text: "LATEST_VISIBLE_REPLY" }, { type: "thinking", text: "HIDDEN_THINKING_NOISE" }, { type: "tool", toolCallId: "probe" },
+    ], toolCalls: [{ id: "probe", name: "TOOL_NAME_NOISE", status: "ok", input: "TOOL_ARGUMENT_NOISE", output: "TOOL_RESULT_NOISE" }], attachments: [{ id: "ATTACHMENT_NOISE" }] });
+    supervisor.events.append("chat_message", { n: 9002, role: "user", at: now, text: "WITHDRAWN_INPUT_NOISE", delivery: { status: "queued" } });
+    supervisor.events.append("chat_message", { n: 9002, role: "user", at: now, text: "WITHDRAWN_INPUT_NOISE", delivery: { status: "cancelled" } });
+    supervisor.events.append("chat_message", { n: 9003, role: "user", at: now, text: "QUEUED_INPUT_NOISE", delivery: { status: "queued" } });
+    supervisor.events.append("chat_message", { n: 9004, role: "assistant", at: now, text: "RAW_RELAY_NOISE", relayId: "R-fixture" });
+    supervisor.events.append("chat_message", { n: 9005, role: "assistant", at: now, text: "", blocks: [{ type: "thinking", text: "THINKING_ONLY_NOISE" }] });
+    supervisor.events.append("chat_message", { n: 9006, role: "user", at: now, text: "ACCEPTED_INPUT_ONCE", delivery: { status: "queued" } });
+    supervisor.events.append("chat_message", { n: 9006, role: "user", at: now, text: "ACCEPTED_INPUT_ONCE", delivery: { status: "done" } });
+    supervisor.events.append("chat_message", { n: 9007, role: "assistant", at: now, text: "LEGACY_VISIBLE_REPLY", blocks: [] });
+    supervisor.events.append("chat_queue_paused", { paused: true });
+    await supervisor.dispose();
+    const restarted = await open();
+    // Keep the synthetic queued message pending while auditing its exclusion from coach input.
+    vi.spyOn(restarted.main, "canReceiveRelay").mockReturnValue(true);
+    advance(31 * 60000);
+    restarted.coachSettings.update({ ideasPerDay: 1 });
+    const inputs: string[] = [];
+    harness.setResponses([
+      context => { inputs.push(context.messages.map(getMessageText).join("\n")); return fauxAssistantMessage("no changes"); },
+      context => { inputs.push(context.messages.map(getMessageText).join("\n")); return fauxAssistantMessage(JSON.stringify({ ideas: [], recap: null })); },
+    ]);
+    await restarted.coach.tick();
+    expect(inputs).toHaveLength(2);
+    for (const input of inputs) {
+      for (const visible of ["VISIBLE_USER_REQUEST", "VISIBLE_COMMENTARY", "VISIBLE_FINAL_REPLY", "LATEST_VISIBLE_REPLY", "ACCEPTED_INPUT_ONCE", "LEGACY_VISIBLE_REPLY"]) expect(input.split(visible)).toHaveLength(2);
+      expect(input).not.toContain("_NOISE");
+      expect(input).not.toContain('"toolCallId"');
+      expect(input).not.toContain('"toolCalls"');
+    }
+  });
+  it("reviews long daily histories in bounded chronological batches without dropping old messages", async () => {
+    const { supervisor, harness, now } = await setup();
+    const messages = Array.from({ length: 40 }, (_, index) => `DAILY_MESSAGE_${String(index).padStart(2, "0")} ${"x".repeat(3900)}`);
+    for (const [index, text] of messages.entries()) supervisor.events.append("chat_message", { n: 9000 + index, role: "user", at: now - 60000 + index, text, delivery: { status: "done" } });
+    const inputs: string[] = [];
+    harness.setResponses(Array.from({ length: 3 }, () => context => { inputs.push(context.messages.map(getMessageText).join("\n")); return fauxAssistantMessage("part reviewed"); }));
+    await supervisor.coach.tick();
+    expect(inputs).toHaveLength(2);
+    const joined = inputs.join("\n");
+    for (let index = 0; index < messages.length; index++) expect(joined.split(`DAILY_MESSAGE_${String(index).padStart(2, "0")}`)).toHaveLength(2);
+    expect(inputs[0]).toContain("Part 1 of 2");
+    expect(inputs[1]).toContain("Part 2 of 2");
+    for (const input of inputs) expect(input.split("## Conversations in the last 24 hours\n")[1].split("\n\n## Tasks")[0].length).toBeLessThanOrEqual(120000);
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data).toMatchObject({ kind: "memory", result: "ok", messageCount: 42, usage: { userMessages: 2 } });
+  });
+  it("rolls back earlier notebook batches when a later batch fails", async () => {
+    const { supervisor, harness, paths, now } = await setup();
+    writeFileSync(join(paths.memoryDir, "USER.md"), "before batches\n");
+    for (let index = 0; index < 40; index++) supervisor.events.append("chat_message", { n: 9000 + index, role: "user", at: now - 60000 + index, text: `${index} ${"x".repeat(3900)}`, delivery: { status: "done" } });
+    harness.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "USER.md", content: "temporary batch memory\n" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("first part completed"),
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "later batch failed" }),
+    ]);
+    await supervisor.coach.tick();
+    expect(readFileSync(join(paths.memoryDir, "USER.md"), "utf8")).toBe("before batches\n");
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data).toMatchObject({ kind: "memory", result: "failed" });
+    expect(supervisor.events.ofKind("coach_run").some(event => event.data.result === "ok")).toBe(false);
+  });
+  it("discards an idea whose conversation was replaced while it was generating", async () => {
+    const { supervisor, harness } = await setup();
+    const oldLine = supervisor.main.state().messages[0];
+    supervisor.coachSettings.update({ ideasPerDay: 1 });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    harness.setResponses([
+      fauxAssistantMessage("no memory changes"),
+      async () => { entered.resolve(); await release.promise; return fauxAssistantMessage(JSON.stringify({ ideas: [{ title: "old idea", evidence: [oldLine.id], why: "old context", question: "Look into it?", prep: null }], recap: null })); },
+    ]);
+    const run = supervisor.coach.tick();
+    await entered.promise;
+    try { await supervisor.main.newConversation(); } finally { release.resolve(); }
+    await run;
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data).toMatchObject({ kind: "idea", result: "skipped", reason: "conversation_changed" });
+    expect(supervisor.events.ofKind("idea_raised")).toHaveLength(0);
+    expect(supervisor.events.ofKind("relay_enqueued")).toHaveLength(0);
   });
   it("rejects malformed JSON and invented message references", () => {
     expect(() => parseIdeas("not json", new Set(), new Set())).toThrow();

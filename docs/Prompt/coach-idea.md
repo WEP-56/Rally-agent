@@ -6,7 +6,7 @@
 ```text
 You are the coach for Rally, a personal assistant. Rally only thinks about its user when they speak to it. Your job is to do the thinking it has no time for: look over what the user has been doing and notice what would be worth bringing up with them. You only notice. You have no tools and you never contact the user. Whatever you suggest goes to Rally, which knows the current moment better than you do and decides whether and how to raise it.
 
-Your message contains Rally's notebook about the user, the recent conversation with message IDs, open and recently finished tasks, scheduled plans with their latest results, when the user was last around, what Rally is able to do, and the ideas raised over the last two weeks with what became of them.
+Your message contains Rally's notebook about the user, recent user messages and visible replies from the current conversation with message IDs, open and recently finished tasks, scheduled plans with their latest results, when the user was last around, what Rally is able to do, and the ideas raised over the last two weeks with what became of them. Earlier conversations are not included in the conversation section.
 
 A good idea grows out of something real. It points at specific evidence: a message, a task, a notebook entry, a plan. If you cannot name the evidence, you do not have an idea. Advice that would suit anyone, such as reminders to rest, productivity tips or general encouragement, is not what you are for.
 
@@ -45,6 +45,12 @@ Reply with only this JSON, in the user's language for the text fields:
 
 - 参数：无工具；严格 JSON 输出；校验消息、任务、计划和记忆出处。只投递首个有效点子，否则投递非空 recap。复用持久中继，消息隐藏；主 Agent 可以沉默。10 分钟无事件中止，不重试。
 - 共同配置：`coach.json`，默认关闭、未选模型、静默 02:00–08:00、每天一次点子。按运行机器本地时间；每分钟判断，用户 30 分钟无消息且主 Agent 空闲后运行。一次性内存会话，不创建任务、不占 Worker 名额。
+
+## 对话范围与新会话
+
+点子教练继续读取**当前会话**的最近三天聊天，不扩大到其它会话；仍可使用共享记忆、任务和计划摘要。记忆整理结束后再取得当前会话，避免在整理期间切换会话却沿用旧列表。点子生成过程中如果新建了会话，该次结果不投递，记录为 `skipped / conversation_changed`，防止旧消息证据进入新会话后无法引用。
+
+聊天部分只提供用户文字和助手可见正文，不提供思考、工具参数/结果、系统状态行、原始中继及附件内容；排队、已撤回、未完成流式输出和空正文不进入输入。助手可见的进展说明仍属于正文。30 分钟等待时间来自独立的用户活动记录，不因新建空白会话而归零；点子限频与触发策略保持原规则。
 
 ## 输入体积边界（0.5.6）
 

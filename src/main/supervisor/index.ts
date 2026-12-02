@@ -230,7 +230,8 @@ export class Supervisor {
 			this.coach = new Coach({
 				canRun: () => this.inactivity.canRun(),
 				settings: () => this.coachSettings.state(), models: this.models, memory: this.memory, events: this.events, audit: this.audit, processes: this.processes, agentDir: paths.agentDir,
-				messages: () => this.main.state().messages.filter(line => line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled"), mainBusy: () => this.main.isBusy() || !this.main.canReceiveRelay(),
+				messages: () => this.main.state().messages, history: (since, until) => this.main.history(since, until),
+				lastUserAt: () => this.inactivity.state().lastUserAt, mainBusy: () => this.main.isBusy() || !this.main.canReceiveRelay(),
 				tasks: () => this.store.list(), schedules: () => this.schedules.list(), capabilities,
 				deliverIdea: render => this.relay.idea(render), now: options.coachNow, random: options.coachRandom,
 			});

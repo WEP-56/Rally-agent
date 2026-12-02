@@ -60,6 +60,8 @@ jobs:
           node ../../node_modules/vitest/dist/cli.js --run test/suite/rally-context-budgets.test.ts
           node ../../node_modules/vitest/dist/cli.js --run test/suite/rally-delete-gate.test.ts
           node ../../node_modules/vitest/dist/cli.js --run test/suite/rally-snapshot.test.ts
+          node ../../node_modules/vitest/dist/cli.js --run test/suite/rally-coach.test.ts
+          node ../../node_modules/vitest/dist/cli.js --run test/suite/rally-chat-search-history.test.ts
       - name: Verify external agent discovery and offline ACP sessions
         if: matrix.target != 'android'
         working-directory: packages/coding-agent
