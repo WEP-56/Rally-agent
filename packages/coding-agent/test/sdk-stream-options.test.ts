@@ -13,6 +13,7 @@ import { streamSimple as streamOpenAI } from "@rally/ai/api/openai-completions";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
+import { estimateProviderInput, providerOutputLimit } from "../src/core/request-budget.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -222,7 +223,7 @@ describe("createAgentSession stream options", () => {
 		}
 	});
 
-	it.each(["safe", "late system text", "late schema", "late output limit"] as const)(
+	it.each(["safe", "wire framing boundary", "late system text", "late schema", "late output limit"] as const)(
 		"checks actual OpenAI payload after extension rewrites: %s",
 		async (change) => {
 			const model = {
@@ -235,6 +236,11 @@ describe("createAgentSession stream options", () => {
 			});
 			const mutatePayload = vi.fn((payload: unknown) => {
 				if (change === "safe") return { ...(payload as object), user: "fixture-sentinel" };
+				if (change === "wire framing boundary") {
+					const outgoing = { ...(payload as object), user: "" };
+					const padding = model.contextWindow - model.maxTokens + 24 - estimateProviderInput(outgoing);
+					return { ...outgoing, user: "x".repeat(padding * 3) };
+				}
 				if (change === "late system text") {
 					// Extensions may edit the payload in place and return undefined.
 					const { messages } = payload as { messages: Array<{ role: string; content: string }> };
@@ -272,9 +278,15 @@ describe("createAgentSession stream options", () => {
 				await session.bindExtensions({});
 				await session.prompt("ordinary prompt");
 				expect(mutatePayload).toHaveBeenCalledTimes(1);
-				if (change === "safe") {
+				if (change === "safe" || change === "wire framing boundary") {
 					expect(captureFetch).toHaveBeenCalledTimes(1);
-					expect(String(captureFetch.mock.calls[0]?.[1]?.body)).toContain("fixture-sentinel");
+					const wire = JSON.parse(String(captureFetch.mock.calls[0]?.[1]?.body));
+					if (change === "safe") expect(wire.user).toBe("fixture-sentinel");
+					else {
+						expect(providerOutputLimit(wire)).toBe(model.maxTokens - 24);
+						expect(estimateProviderInput(wire) + (providerOutputLimit(wire) ?? 0)).toBe(model.contextWindow);
+						expect(JSON.stringify(wire.messages)).toContain("ordinary prompt");
+					}
 					expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 					expect(session.cacheWarmingStatus?.state, JSON.stringify(session.cacheWarmingStatus)).toBe("scheduled");
 				} else {

@@ -249,7 +249,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		model: Model<Api>,
 		context: TranscriptContext,
 		options: SimpleStreamOptions,
-	) => Pick<SimpleStreamOptions, "maxTokens" | "onPayload">;
+	) => Pick<SimpleStreamOptions, "maxTokens" | "onPayload" | "maxRetries">;
 
 	/**
 	 * Resolves an API key dynamically for each LLM call.

@@ -211,21 +211,56 @@ function positive(value: unknown): number | undefined {
 }
 
 /** Wire names used by chat adapters. Reasoning under a shared max is not counted twice. */
+function providerOutputFields(payload: unknown) {
+	const google = field(payload, "config") === undefined ? "generationConfig" : "config";
+	const config = field(payload, google);
+	return [
+		...(["max_tokens", "max_completion_tokens", "max_output_tokens", "maxTokens"] as const).map((key) => ({
+			parent: undefined,
+			key,
+			cap: positive(field(payload, key)),
+			thinking: 0,
+		})),
+		...(["inferenceConfig", "options"] as const).map((parent) => ({
+			parent,
+			key: "maxTokens",
+			cap: positive(field(field(payload, parent), "maxTokens")),
+			thinking: 0,
+		})),
+		{
+			parent: google,
+			key: "maxOutputTokens",
+			cap: positive(field(config, "maxOutputTokens")),
+			thinking: positive(field(field(config, "thinkingConfig"), "thinkingBudget")) ?? 0,
+		},
+	];
+}
+
 export function providerOutputLimit(payload: unknown): number | undefined {
-	const config = field(payload, "config") ?? field(payload, "generationConfig");
-	const googleOutput = positive(field(config, "maxOutputTokens"));
-	const googleThinking = positive(field(field(config, "thinkingConfig"), "thinkingBudget"));
-	return (
-		Math.max(
-			positive(field(payload, "max_tokens")) ?? 0,
-			positive(field(payload, "max_completion_tokens")) ?? 0,
-			positive(field(payload, "max_output_tokens")) ?? 0,
-			positive(field(payload, "maxTokens")) ?? 0,
-			positive(field(field(payload, "inferenceConfig"), "maxTokens")) ?? 0,
-			positive(field(field(payload, "options"), "maxTokens")) ?? 0,
-			(googleOutput ?? 0) + (googleThinking ?? 0),
-		) || undefined
+	return Math.max(...providerOutputFields(payload).map(({ cap, thinking }) => (cap ?? 0) + thinking)) || undefined;
+}
+
+/** Fit the adapter's own, unambiguous output control to the final serialized input. */
+export function capProviderOutput(payload: unknown, room: number): object | undefined {
+	if (!payload || typeof payload !== "object") return undefined;
+	const limiting = providerOutputFields(payload).filter(({ cap, thinking }) => (cap ?? 0) + thinking > room);
+	if (limiting.length !== 1) return undefined;
+	const { parent, key, cap, thinking } = limiting[0];
+	const answer = Math.floor(room - thinking);
+	// These reasoning budgets share the existing token cap. Do not sum them twice, but don't
+	// make a request whose cap no longer leaves room for the already-selected reasoning budget.
+	const sharedThinking = Math.max(
+		positive(field(field(payload, "thinking"), "budget_tokens")) ?? 0,
+		positive(field(field(field(payload, "additionalModelRequestFields"), "thinking"), "budget_tokens")) ?? 0,
+		...["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"].map(
+			(name) => positive(field(payload, name)) ?? 0,
+		),
 	);
+	if (cap === undefined || answer < (key === "max_output_tokens" ? 16 : 1) || answer <= sharedThinking)
+		return undefined;
+	return parent
+		? { ...payload, [parent]: { ...(field(payload, parent) as object), [key]: answer } }
+		: { ...payload, [key]: answer };
 }
 
 export function requestOutputReserve(model: Model<Api>, reserveTokens: number): number {

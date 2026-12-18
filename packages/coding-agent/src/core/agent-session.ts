@@ -32,7 +32,14 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@rally/agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@rally/ai";
+import {
+	canWaitForProviderRetry,
+	classifyProviderFailure,
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	retryDelayMs,
+} from "@rally/ai";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -122,6 +129,7 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import {
+	capProviderOutput,
 	estimateProviderInput,
 	estimateRequestInput,
 	providerOutputLimit,
@@ -856,7 +864,7 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareModelMessages = this.agent.prepareModelMessages;
 		this.agent.prepareModelMessages = async (messages, model, signal) => {
-			let prepared = await previousPrepareModelMessages?.(messages, model, signal) ?? messages;
+			let prepared = (await previousPrepareModelMessages?.(messages, model, signal)) ?? messages;
 			if (model.contextWindow <= 0) return prepared;
 			const settings = this.settingsManager.getCompactionSettings(model);
 			const reserve = requestOutputReserve(model, settings.reserveTokens);
@@ -866,9 +874,10 @@ export class AgentSession {
 				await this._runAutoCompaction("threshold", false);
 				signal?.throwIfAborted();
 				const projection = this.sessionManager.buildSessionProjection();
-				const transformed = await this.agent.transformContext?.(projection.messages, signal) ?? projection.messages;
+				const transformed =
+					(await this.agent.transformContext?.(projection.messages, signal)) ?? projection.messages;
 				prepared = await this.agent.convertToLlm(transformed);
-				prepared = await previousPrepareModelMessages?.(prepared, model, signal) ?? prepared;
+				prepared = (await previousPrepareModelMessages?.(prepared, model, signal)) ?? prepared;
 				input = estimateRequestInput(prepared, model);
 			}
 			if (input + reserve > model.contextWindow) throw requestBudgetError(input, reserve, model.contextWindow);
@@ -877,12 +886,17 @@ export class AgentSession {
 		const previousPrepareModelOptions = this.agent.prepareModelOptions;
 		this.agent.prepareModelOptions = (model, context, options) => {
 			const prepared = { ...options, ...previousPrepareModelOptions?.(model, context, options) };
-			if (model.contextWindow <= 0) return { maxTokens: prepared.maxTokens, onPayload: prepared.onPayload };
+			// A Pi-managed turn already owns its retry budget, including recovery from a broken
+			// response stream. Do not let every Pi attempt start another provider retry loop.
+			const maxRetries = this.settingsManager.getRetryEnabled() ? 0 : prepared.maxRetries;
+			if (model.contextWindow <= 0)
+				return { maxRetries, maxTokens: prepared.maxTokens, onPayload: prepared.onPayload };
 			const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
 			const projectedInput = estimateRequestInput(context.messages, model);
 			const room = model.contextWindow - projectedInput;
 			const desiredOutput = prepared.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : reserve);
 			return {
+				maxRetries,
 				// Let the adapter keep its existing clamping and reasoning defaults. Only cap when the
 				// final projection leaves less room than the configured output ceiling.
 				maxTokens: room < desiredOutput ? room : prepared.maxTokens,
@@ -893,8 +907,23 @@ export class AgentSession {
 					const input = Math.max(projectedInput, estimateProviderInput(finalPayload));
 					const finalOutput = providerOutputLimit(finalPayload);
 					const output = Math.max(reserve, finalOutput ?? (adapterOutput === undefined ? 0 : desiredOutput));
-					if (input + output > model.contextWindow) throw requestBudgetError(input, output, model.contextWindow);
-					return replacement;
+					if (input + output <= model.contextWindow) return replacement;
+					// Transport framing can make the projection slightly larger. Keep the input intact
+					// and fit the adapter's original output limit, not an override made by an extension.
+					const available = model.contextWindow - input;
+					if (available >= reserve && finalOutput !== undefined && finalOutput === adapterOutput) {
+						const adjusted = capProviderOutput(finalPayload, available);
+						if (adjusted) {
+							const adjustedInput = Math.max(projectedInput, estimateProviderInput(adjusted));
+							const adjustedOutput = providerOutputLimit(adjusted);
+							if (
+								adjustedOutput !== undefined &&
+								adjustedInput + Math.max(reserve, adjustedOutput) <= model.contextWindow
+							)
+								return adjusted;
+						}
+					}
+					throw requestBudgetError(input, output, model.contextWindow);
 				},
 			};
 		};
@@ -1296,7 +1325,7 @@ export class AgentSession {
 				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
-						success: true,
+						success: assistantMsg.stopReason !== "aborted",
 						attempt: this._retryAttempt,
 					});
 					this._retryAttempt = 0;
@@ -2952,7 +2981,7 @@ export class AgentSession {
 			request.thinkingLevel,
 			this.agent.streamFunction,
 			request.env,
-			this.settingsManager.getRetrySettings(),
+			this._retryPolicy(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
 		);
@@ -3165,6 +3194,18 @@ export class AgentSession {
 		// A local rejection already ran the preflight recovery, or the mutated provider payload
 		// failed afterward. Do not trigger another summary for the same blocked request.
 		if (assistantMessage.errorMessage?.includes(REQUEST_BUDGET_ERROR)) return false;
+		if (assistantMessage.stopReason === "error") {
+			const failure =
+				assistantMessage.providerFailure ??
+				classifyProviderFailure(assistantMessage.errorMessage, assistantMessage.provider);
+			if (
+				failure.kind === "auth" ||
+				failure.kind === "quota" ||
+				failure.kind === "invalid" ||
+				failure.kind === "cancelled"
+			)
+				return false;
+		}
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
@@ -3933,7 +3974,17 @@ export class AgentSession {
 		if (message.errorMessage?.includes(REQUEST_BUDGET_ERROR)) return false;
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
-		return isRetryableAssistantError(message);
+		return (
+			isRetryableAssistantError(message) &&
+			canWaitForProviderRetry(message.providerFailure?.retryAfterMs, this._retryPolicy())
+		);
+	}
+
+	private _retryPolicy() {
+		return {
+			...this.settingsManager.getRetrySettings(),
+			maxProviderDelayMs: this.settingsManager.getProviderRetrySettings().maxRetryDelayMs,
+		};
 	}
 
 	/**
@@ -3997,27 +4048,28 @@ export class AgentSession {
 			return false;
 		}
 
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
+		const delayMs = Math.max(retryDelayMs(settings, this._retryAttempt), message.providerFailure?.retryAfterMs ?? 0);
 
-		this._emit({
-			type: "auto_retry_start",
-			attempt: this._retryAttempt,
-			maxAttempts: settings.maxRetries,
-			delayMs,
-			errorMessage: message.errorMessage || "Unknown error",
-		});
-
-		// Keep the failed attempt in raw history while durably omitting it from model projection.
-		this._omitRecoveryAttempt(message);
-
-		// Wait with exponential backoff (abortable)
-		this._retryAbortController = new AbortController();
+		// Install the cancellation handle before notifying listeners that they can use it.
+		const retryAbort = new AbortController();
+		this._retryAbortController = retryAbort;
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
-		} catch {
-			// Aborted during sleep - emit end event so UI can clean up
-			this._finishCancelledRetry();
-			return false;
+			this._emit({
+				type: "auto_retry_start",
+				attempt: this._retryAttempt,
+				maxAttempts: settings.maxRetries,
+				delayMs,
+				errorMessage: message.errorMessage || "Unknown error",
+			});
+			// Keep the failed attempt in raw history while durably omitting it from model projection.
+			this._omitRecoveryAttempt(message);
+			try {
+				await sleep(delayMs, retryAbort.signal);
+			} catch {
+				// Aborted during sleep - emit end event so UI can clean up.
+				this._finishCancelledRetry();
+				return false;
+			}
 		} finally {
 			this._retryAbortController = undefined;
 		}
@@ -4289,7 +4341,7 @@ export class AgentSession {
 					replaceInstructions,
 					reserveTokens: branchSummarySettings.reserveTokens,
 					streamFn: this.agent.streamFunction,
-					retry: this.settingsManager.getRetrySettings(),
+					retry: this._retryPolicy(),
 					callbacks: this._summarizationRetryCallbacks({ source: "branchSummary" }),
 				});
 				if (result.aborted) {
@@ -4559,7 +4611,7 @@ export class AgentSession {
 			hint: options.hint,
 			signal: options.signal,
 			streamFn: this.agent.streamFunction,
-			retry: this.settingsManager.getRetrySettings(),
+			retry: this._retryPolicy(),
 			sessionId: this.sessionId,
 		});
 	}

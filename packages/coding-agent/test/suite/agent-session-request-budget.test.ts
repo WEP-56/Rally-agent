@@ -2,7 +2,12 @@ import type { AgentTool } from "@rally/agent-core";
 import { fauxAssistantMessage, type ImageContent, type Message } from "@rally/ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
-import { estimateProviderInput, estimateRequestInput, providerOutputLimit } from "../../src/core/request-budget.ts";
+import {
+	capProviderOutput,
+	estimateProviderInput,
+	estimateRequestInput,
+	providerOutputLimit,
+} from "../../src/core/request-budget.ts";
 import { createHarness, getUserTexts, type Harness } from "./harness.ts";
 
 function pngHeader(width: number, height: number): ImageContent {
@@ -145,5 +150,30 @@ describe("final conversation request budget (offline)", () => {
 			384,
 		);
 		expect(providerOutputLimit({ max_tokens: 1024, thinking: { budget_tokens: 512 } })).toBe(1024);
+	});
+
+	it("fits the reported 32K boundary without changing messages or spending the output reserve", () => {
+		const messages = [{ role: "user", content: "kept in full" }];
+		const payload = { messages, max_completion_tokens: 14696 };
+		const payloadRoom = 32768 - (18072 + 24);
+		const adjusted = capProviderOutput(payload, payloadRoom);
+		expect(adjusted).toEqual({ messages, max_completion_tokens: 14672 });
+		expect(payload.max_completion_tokens).toBe(14696);
+		expect(providerOutputLimit(adjusted)).toBe(14672);
+		expect(capProviderOutput({ input: messages }, payloadRoom)).toBeUndefined();
+		expect(capProviderOutput({ max_output_tokens: 14696 }, 15)).toBeUndefined();
+		expect(
+			capProviderOutput({ config: { maxOutputTokens: 100, thinkingConfig: { thinkingBudget: 1024 } } }, 1040),
+		).toEqual({ config: { maxOutputTokens: 16, thinkingConfig: { thinkingBudget: 1024 } } });
+		expect(capProviderOutput({ max_tokens: 2048, thinking: { budget_tokens: 1024 } }, 1024)).toBeUndefined();
+		expect(
+			capProviderOutput(
+				{
+					inferenceConfig: { maxTokens: 2048 },
+					additionalModelRequestFields: { thinking: { budget_tokens: 1024 } },
+				},
+				900,
+			),
+		).toBeUndefined();
 	});
 });
