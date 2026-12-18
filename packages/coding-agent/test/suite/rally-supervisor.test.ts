@@ -563,10 +563,10 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 		}
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
-	it("shows the main chat status and suggests compaction before the configured limit", async () => {
+	it("suggests compaction near the limit but keeps the checkpoint when a protected request leaves no room", async () => {
 		const activities = new Set<string>();
 		const { harness, paths, supervisor } = await setup(false, 1, undefined, undefined, {
-			reserveTokens: 25600, // 80% of the faux model's 128k context window.
+			reserveTokens: 25600, // Suggest compaction after using 80% of the faux model's 128k window.
 			emitChat: event => { if (event.type === "header" && event.header.activity) activities.add(event.header.activity); },
 		});
 		const source = { platform: "qq" as const, appId: "header-test", chatId: "owner" };
@@ -584,9 +584,13 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 		await supervisor.main.sendFromIm("b".repeat(175000), { ...source, messageId: "near" });
 		expect(supervisor.main.state().header.showCompact).toBe(true);
 		const compacted = await supervisor.main.reset();
-		expect(compacted, supervisor.main.state().messages.at(-1)?.text).toBe(true);
+		// The compaction hint estimates pressure, not whether a new checkpoint can fit.
+		// The newest original must remain verbatim even when that prevents compression.
+		expect(compacted).toBe(false);
 		expect(activities).toContain("compacting");
-		expect(supervisor.main.state().header).toMatchObject({ activity: null, showCompact: false, showNewConversation: false });
+		expect(supervisor.main.state().messages.at(-1)?.text).toMatch(/CONTINUITY_BUDGET/);
+		expect(supervisor.main.state().messages.filter(line => line.role === "user").at(-1)?.text).toBe("b".repeat(175000));
+		expect(supervisor.main.state().header).toMatchObject({ activity: null, showCompact: true, showNewConversation: false });
 	});
 
 	it("reveals new conversation only after four completed compactions, including prior segments", async () => {

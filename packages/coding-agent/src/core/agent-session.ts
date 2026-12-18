@@ -79,6 +79,7 @@ import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	buildContinuityRequest,
 	type ContinuityCompactionHost,
+	type ContinuityDraft,
 	type ContinuityPlan,
 	type ContinuityRebuildRequest,
 	continuityProjection,
@@ -3010,7 +3011,7 @@ export class AgentSession {
 				throw new Error("CONTINUITY_STALE: new input or runtime revision; keeping old projection");
 		};
 		const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
-		const budgets = getContinuityBudgets(plan, host, model, reserve);
+		const budgets = getContinuityBudgets(plan, host, model, reserve, snapshot.requiredSources);
 		const required = new Set(snapshot.requiredSources.map((source) => source.ref));
 		const evidence = (snapshot.evidence ?? []).filter((source) => !required.has(source.ref));
 		const input: ContinuityRebuildRequest = {
@@ -3026,6 +3027,7 @@ export class AgentSession {
 		let depth = plan.previous ? plan.previous.depth + 1 : plan.previousSummary ? 1 : 0;
 		let verifiedThrough = since;
 		let rendered: ReturnType<typeof renderContinuityDraft> | undefined;
+		let coverage: ContinuityDraft["coverage"];
 		let usage: Usage | undefined;
 		if (depth >= 3 && host.rebuild && !snapshot.incomplete) {
 			try {
@@ -3035,6 +3037,7 @@ export class AgentSession {
 					depth = 0;
 					verifiedThrough = snapshot.through;
 					verifiedRefs = rendered.criticalRefs;
+					coverage = rebuilt.coverage;
 				}
 			} catch {
 				// A failed rebuild never replaces the projection or resets semantic depth.
@@ -3089,17 +3092,7 @@ export class AgentSession {
 		}
 		const projected = continuityProjection(plan, rendered.summary);
 		const transformed = (await host.previewContext?.(projected, signal)) ?? projected;
-		const normalized = await this.agent.convertToLlm(transformed);
-		const changedTools = getToolStateChanges(
-			getCurrentTools(normalized),
-			this.agent.state.tools.map(toToolDeclaration),
-		);
-		if (changedTools.toolsAdded.length || changedTools.toolsRemoved.length) {
-			normalized.push({ role: "system", content: "", timestamp: Date.now(), ...changedTools });
-		}
-		if (model.contextWindow > 0 && estimateRequestInput(normalized, model) + reserve + 128 > model.contextWindow) {
-			throw new Error("CONTINUITY_BUDGET: candidate with live context does not fit; keeping original projection");
-		}
+		await this.validateContinuityProjection(transformed, model);
 		return {
 			assertCurrent,
 			summary: rendered.summary,
@@ -3112,9 +3105,27 @@ export class AgentSession {
 					verifiedThrough,
 					verifiedRefs,
 					refs: rendered.refs,
+					appendixOffset: rendered.appendixOffset,
+					...(coverage && { coverage }),
 				},
 			},
 		};
+	}
+
+	/** Read-only admission for a host-prepared projection (including its dynamic context and tools). */
+	async validateContinuityProjection(messages: AgentMessage[], model: Model<any>): Promise<void> {
+		const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
+		const normalized = await this.agent.convertToLlm(messages);
+		const changedTools = getToolStateChanges(
+			getCurrentTools(normalized),
+			this.agent.state.tools.map(toToolDeclaration),
+		);
+		if (changedTools.toolsAdded.length || changedTools.toolsRemoved.length) {
+			normalized.push({ role: "system", content: "", timestamp: Date.now(), ...changedTools });
+		}
+		if (model.contextWindow > 0 && estimateRequestInput(normalized, model) + reserve + 128 > model.contextWindow) {
+			throw new Error("CONTINUITY_BUDGET: candidate with live context does not fit; keeping original projection");
+		}
 	}
 
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */

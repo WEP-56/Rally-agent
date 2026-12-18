@@ -24,8 +24,9 @@ describe("live continuity compaction (offline)", () => {
 		harness?.cleanup();
 		harness = undefined;
 	});
-	async function setup() {
+	async function setup(contextWindow = 128000) {
 		harness = await createHarness({
+			models: [{ id: "offline", contextWindow, maxTokens: 4096 }],
 			initialActiveToolNames: [],
 			settings: { compaction: { enabled: false, reserveTokens: 512 } },
 		});
@@ -59,6 +60,64 @@ describe("live continuity compaction (offline)", () => {
 		expect(h.sessionManager.buildSessionProjection().messages.filter((message) => message.role !== "system")).toEqual(
 			[expect.objectContaining({ role: "compactionSummary", summary: result.summary })],
 		);
+	});
+
+	it("preserves 3000 Chinese characters outside the 4096 summary allowance, including on the next turn", async () => {
+		const h = await setup(16384);
+		const original = "甲乙丙丁戊".repeat(600);
+		h.snapshot.requiredSources = [{ ...activeSource, text: original }];
+		const succinct = JSON.stringify(draft());
+		h.setResponses([fauxAssistantMessage(succinct)]);
+		expect((await h.session.compact()).summary).toContain(original);
+		let observed = 0;
+		h.setResponses([
+			(context) => {
+				expect(JSON.stringify(context.messages).split(original)).toHaveLength(2);
+				observed++;
+				return fauxAssistantMessage("closed");
+			},
+			(context) => {
+				// Reuse the prose/index, but get verbatim evidence fresh from the host (not twice).
+				expect(JSON.stringify(context.messages).split(original)).toHaveLength(2);
+				observed++;
+				return fauxAssistantMessage(succinct);
+			},
+		]);
+		await h.session.prompt("继续核对");
+		expect((await h.session.compact()).summary).toContain(original);
+		expect(observed).toBe(2);
+	});
+
+	it("rejects an oversized generated summary even when the protected original has its own allowance", async () => {
+		const h = await setup(32768);
+		const before = h.sessionManager.getLeafId();
+		h.snapshot.requiredSources = [{ ...activeSource, text: "原".repeat(3000) }];
+		const oversized = draft();
+		oversized.sections.focus[0].text = "大".repeat(3000);
+		h.setResponses([fauxAssistantMessage(JSON.stringify(oversized))]);
+		await expect(h.session.compact()).rejects.toThrow("summary exceeds its budget");
+		expect(h.sessionManager.getLeafId()).toBe(before);
+	});
+
+	it("charges the protected appendix against the live Router request and retains history on overflow", async () => {
+		const h = await setup(12288);
+		const before = h.sessionManager.getLeafId();
+		const original = "原".repeat(3000);
+		h.snapshot.requiredSources = [{ ...activeSource, text: original }];
+		h.session.setContinuityCompaction({
+			readSnapshot: () => h.snapshot,
+			async previewContext(messages) {
+				expect(JSON.stringify(messages)).toContain(original);
+				// Neither the ~8k live facts nor the ~4.5k original alone fills the model.
+				return [
+					...messages,
+					{ role: "custom", display: false, customType: "live-facts", timestamp: 0, content: "x".repeat(24000) },
+				];
+			},
+		});
+		h.setResponses([fauxAssistantMessage(JSON.stringify(draft()))]);
+		await expect(h.session.compact()).rejects.toThrow("candidate with live context does not fit");
+		expect(h.sessionManager.getLeafId()).toBe(before);
 	});
 
 	it("leaves the entire unclosed request and tool protocol after the projected checkpoint", async () => {
@@ -145,6 +204,27 @@ describe("live continuity compaction (offline)", () => {
 			expect(h.sessionManager.buildSessionProjection().messages).toEqual(projection);
 		},
 	);
+
+	it("persists a coverage receipt from verified reconstruction but never from rolling model JSON", async () => {
+		const h = await setup();
+		const coverage = { since: 0, through: 3, reviewed: 1, batches: [{ units: 1, digest: "host-digest" }] };
+		h.session.setContinuityCompaction({
+			readSnapshot: () => h.snapshot,
+			rebuild: async () => ({ ...draft(), coverage }),
+		});
+		for (let round = 0; round < 4; round++) {
+			if (round > 0) {
+				h.setResponses([fauxAssistantMessage("closed")]);
+				await h.session.prompt(`round ${round}`);
+			}
+			if (round < 3) {
+				h.setResponses([fauxAssistantMessage(JSON.stringify({ ...draft(), coverage: { forged: true } }))]);
+			}
+			const result = await h.session.compact();
+			if (round < 3) expect(result.details).not.toHaveProperty("continuity.coverage");
+			else expect(result.details).toMatchObject({ continuity: { depth: 0, coverage } });
+		}
+	});
 
 	it("tries source rebuilding at recursive depths three and four and refuses an unverified fifth rewrite", async () => {
 		const h = await setup();

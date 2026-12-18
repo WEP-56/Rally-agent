@@ -78,6 +78,9 @@ export class Relay {
 		}
 	}
 
+	/** IDs only. Delivery/parked status is host-owned and never reconstructed from a handoff. */
+	handoffState() { return [...this.pending.keys()].map(id => ({ id, state: this.canRetry(id) ? "pending" : "user_turn_only" })); }
+	routerChanged(): void { this.submitted.clear(); this.available(); }
 	start(): void {
 		if (this.disposed) return;
 		this.captureSources();

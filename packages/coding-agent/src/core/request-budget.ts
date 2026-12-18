@@ -77,6 +77,8 @@ function textTokens(text: string): number {
 	return Math.ceil(weight / 6);
 }
 
+export { textTokens as estimateRequestText };
+
 function jsonTokens(value: unknown): number {
 	return textTokens(JSON.stringify(value) ?? "");
 }

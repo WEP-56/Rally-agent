@@ -22,9 +22,9 @@ import type { EventLog, LoggedEvent } from "./event-log.ts";
 import { closeRoleSession, createRoleSession } from "./session.ts";
 import type { RelayMessage, RelayMode } from "./relay.ts";
 import { searchChat, type ChatSearchParams } from "./chat-search.ts";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
 import type { ResourceStore } from "../resource-store.ts";
 import type { ResourceRef } from "../../shared/resources.ts";
 import { attachmentMessage, resolveAttachments } from "./attachments.ts";
@@ -37,11 +37,13 @@ import { compactDeleteRelay, repairDeleteGateContext } from "./delete-gate.ts";
 import { clipText, saveDetails } from "./payload-budget.ts";
 import { atomicWrite } from "../memory-store.ts";
 import { captureToolEvidence, chatEvidence } from "./record-evidence.ts";
+import { buildRouterHandoff, renderRouterHandoff, type RouterHandoffRuntime } from "./router-handoff-document.ts";
 import { ImReplyNotSent } from "../im-reply.ts";
 
 /** Tools the main agent may call: read-only file access only (docs 02 section 2). */
 const MAIN_TOOLS = ["read", "grep", "find", "ls"];
 const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "record_read", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
+const FRESH_HANDOFF_INTENT = new Set(["task_dispatch", "task_update", "schedule_create", "schedule_update", "task_approve", "task_resume", "task_steer", "task_answer", "task_cancel"]);
 const NEW_CONVERSATION_COMPACTIONS = 4;
 const REPLY_TIMEOUT_MS = 30_000;
 const REPLY_UNKNOWN = "无法确认回复是否送达；请核对原聊天。Rally 不会重发这条回复。";
@@ -53,6 +55,9 @@ export interface MainAgentOptions {
 	models: ModelStore;
 	customTools?: ToolDefinition[];
 	continuity?: ContinuityCompactionHost;
+	/** Host only. No renderer IPC, model tool or automatic trigger. */
+	handoffRuntime?(): RouterHandoffRuntime;
+	onRouterChanged?(): void;
 	workspace?(): WorkspaceState;
 	memory?(): string;
 	identity?(): string;
@@ -78,6 +83,12 @@ export class MainAgent {
 	private unsubscribe: (() => void) | null = null;
 	private starting: Promise<void> | null = null;
 	private replacing?: Promise<void>;
+	private handoffAttempt?: { abort: AbortController; done: Promise<void> };
+	private execution?: { id: string; epoch: number; seedFile: string; snapshotId: string; digest: string };
+	private routerIntentFloor?: { lastId: number; unadmitted: Set<string> };
+	private switching = false;
+	private readonly handoffRuntime?: MainAgentOptions["handoffRuntime"];
+	private readonly onRouterChanged?: MainAgentOptions["onRouterChanged"];
 	private pausing?: Promise<void>;
 	private conversation?: ChatState["conversation"];
 	private disposed = false;
@@ -148,6 +159,8 @@ export class MainAgent {
 		}, (message, id, request) => this.claimImageRequest(message, id, request)));
 		this.models = options.models;
 		this.continuity = options.continuity;
+		this.handoffRuntime = options.handoffRuntime;
+		this.onRouterChanged = options.onRouterChanged;
 		this.resources = options.resources;
 		this.workspace = options.workspace;
 		this.memory = options.memory;
@@ -182,7 +195,7 @@ export class MainAgent {
 	}
 
 	search(params: ChatSearchParams) {
-		const result = searchChat(this.history().filter(line => line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled"), params);
+		const result = searchChat(this.history().filter(line => admittedLine(line)), params);
 		return { ...result, messages: result.messages.map(message => ({ ...message,
 			quotable: this.quote({ id: message.id }) !== null,
 			...(params.id ? chatEvidence(this.events, message.id, true) : {}),
@@ -217,7 +230,7 @@ export class MainAgent {
 		const ids: string[] = [];
 		for (let index = this.messages.length - 1; index >= 0 && ids.length < 5; index--) {
 			const line = this.messages[index];
-			if (line.role === "user" && line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled") ids.push(line.id);
+			if (line.role === "user" && admittedLine(line)) ids.push(line.id);
 		}
 		return ids;
 	}
@@ -227,7 +240,7 @@ export class MainAgent {
 		const index = this.messages.findIndex((line) => line.id === ref.id);
 		if (index === -1) return null;
 		const line = this.messages[index];
-		if (line.role !== "user" || line.delivery?.status === "queued" || line.delivery?.status === "cancelled") return null;
+		if (line.role !== "user" || !admittedLine(line)) return null;
 		let text = line.text;
 		let kind: Quote["kind"] = "user";
 		if (ref.withProposal) {
@@ -548,6 +561,7 @@ export class MainAgent {
 	}
 
 	async abort(): Promise<void> {
+		this.handoffAttempt?.abort.abort();
 		this.setInboxPaused(true);
 		this.inputError = "已停止处理；请核对已有进展。";
 		const session = this.session;
@@ -579,6 +593,122 @@ export class MainAgent {
 		}
 	}
 
+	/**
+	 * Explicit host maintenance operation only. Generation never stops the old Router or consumes
+	 * its inbox. Any new event invalidates the snapshot. The single router_handoff append selects
+	 * BOTH the execution directory and its private seed; uncommitted directories are not candidates
+	 * for cold restore. No user message, Worker action, relay ACK or model inference is synthesized.
+	 */
+	async handoff(signal?: AbortSignal): Promise<void> {
+		await this.start();
+		const old = this.session;
+		if (!old?.model || !this.continuity?.rebuild || !this.handoffRuntime || this.handoffAttempt)
+			throw Error("ROUTER_HANDOFF_UNAVAILABLE");
+		const base = this.execution, asOfSeq = this.events.lastSeq(), leaf = old.sessionManager.getLeafId();
+		const logicalId = this.conversation?.id ?? "main", baseEpoch = base?.epoch ?? 0;
+		const selection = old.model, thinking = old.thinkingLevel;
+		const revision = this.continuity.currentRevision?.();
+		const runtime = this.handoffRuntime();
+		const abort = new AbortController();
+		const stop = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
+		const current = () => {
+			stop.throwIfAborted();
+			if (this.session !== old || this.execution !== base || this.events.lastSeq() !== asOfSeq ||
+				old.sessionManager.getLeafId() !== leaf || old.model !== selection || old.thinkingLevel !== thinking ||
+				this.continuity?.currentRevision?.() !== revision || this.disposed || this.pausing || !this.canRun() ||
+				this.isBusy() || !old.isIdle || this.replacing || this.inboxTurn || this.localSubmissions || this.replying)
+				throw Error("ROUTER_HANDOFF_STALE_OR_BUSY");
+		};
+		current();
+		// A paired transcript alone isn't enough: an undelivered user input or an opaque extension
+		// message could still be staged in Pi. Only host-owned relay notices can be restaged by ID.
+		const pending = new Set<string>();
+		for (const message of old.messages) {
+			if (message.role === "assistant") for (const block of message.content) {
+				if (block.type === "toolCall") pending.add(block.id);
+			}
+			if (message.role === "toolResult" && !pending.delete(message.toolCallId)) throw Error("ROUTER_HANDOFF_UNPAIRED_TOOL");
+		}
+		if (pending.size) throw Error("ROUTER_HANDOFF_UNPAIRED_TOOL");
+		const knownRelays = new Set(runtime.relays.map(item => item.id));
+		if ([...old.getPendingCustomMessages(), ...old.agent.peekQueuedMessages()].some(message => {
+			if (message.role !== "custom" || message.customType !== "rally-relay" || !this.onRouterChanged) return true;
+			const ids = relayIds(message.details);
+			return !ids.length || ids.some(id => !knownRelays.has(id));
+		})) throw Error("ROUTER_HANDOFF_INPUT_PENDING");
+		const stopOnChange = this.events.onAppend(() => { if (!this.switching) abort.abort(Error("ROUTER_HANDOFF_STALE")); });
+		const handoff = async () => {
+			const executionId = randomUUID();
+			const oldDir = this.conversation ? join(this.paths.sessionsMainDir, this.conversation.id) : this.paths.sessionsMainDir;
+			const dir = join(oldDir, ".routers", executionId);
+			let next: AgentSession | undefined, unwatch: (() => void) | undefined, file: string | undefined;
+			try {
+				// A true switch is rare and explicit. Rebuild from all in-scope user evidence rather
+				// than trusting an old semantic handoff or assuming a missing verified watermark.
+				const document = await buildRouterHandoff({ continuity: this.continuity!, runtime, logicalId, baseEpoch, asOfSeq,
+					budget: this.continuity!.budget ?? old.settingsManager.getContinuityCompactionBudget() ?? { summary: 4096, index: 1024 }, signal: stop });
+				current();
+				const view = renderRouterHandoff(document);
+				const manager = SessionManager.create(this.paths.mainCwd, dir);
+				file = manager.getSessionFile();
+				if (!file) throw Error("ROUTER_HANDOFF_NO_FILE");
+				manager.appendCustomMessageEntry("rally-router-handoff", view, false, document);
+				const execution = { id: executionId, epoch: baseEpoch + 1, seedFile: basename(file), snapshotId: document.header.snapshotId,
+					digest: seedDigest(document, view) };
+				const prepared = await this.prepareSession(this.openExecution(oldDir, execution));
+				next = prepared.session;
+				if (!next.model || next.model.id !== selection.id || next.model.provider !== selection.provider ||
+					next.thinkingLevel !== thinking) throw Error("ROUTER_HANDOFF_MODEL_CHANGED");
+				await next.validateContinuityProjection(await prepared.preview(stop), next.model);
+				current();
+				if (JSON.stringify(this.handoffRuntime!()) !== JSON.stringify(runtime)) throw Error("ROUTER_HANDOFF_RUNTIME_CHANGED");
+				unwatch = this.watch(next);
+				this.switching = true;
+				try {
+					this.events.append("router_handoff", { logicalId, baseEpoch, epoch: execution.epoch, executionId,
+						snapshotId: execution.snapshotId, seedFile: execution.seedFile, digest: execution.digest, asOfSeq });
+					// No await and no user callbacks between commit and revocation of the old lease.
+					this.execution = execution;
+					this.markRouterIntentFloor();
+					this.session = next; next = undefined;
+					const previousListener = this.unsubscribe;
+					this.unsubscribe = unwatch; unwatch = undefined;
+					previousListener?.();
+					this.queuedRelays.clear(); this.selectedRelayIds = []; this.attemptedRelayIds.clear();
+				} finally { this.switching = false; }
+				// Do not call onSettled: that denotes an actual model turn and may resolve gates.
+				try { this.onRouterChanged?.(); } catch (error) { console.error("Committed Router relay refresh failed", error); }
+				try { this.refreshModelState(); } catch (error) { console.error("Committed Router UI refresh failed", error); }
+			} finally {
+				if (this.session !== old) await closeRoleSession(old).catch(error => console.error("Retired Router cleanup failed", error));
+				if (next) await closeRoleSession(next);
+				unwatch?.();
+				if (file && this.execution?.id !== executionId) {
+					// A killed preparer can leave an orphan; startup never selects that directory.
+					try { unlinkSync(file); rmdirSync(dir); } catch { /* ignore incomplete private candidate */ }
+				}
+			}
+		};
+		const done = handoff();
+		this.handoffAttempt = { done, abort };
+		try { await done; }
+		finally { this.handoffAttempt = undefined; stopOnChange(); }
+	}
+
+	private openExecution(logicalDir: string, execution: NonNullable<MainAgent["execution"]>) {
+		const dir = join(logicalDir, ".routers", execution.id), seed = join(dir, execution.seedFile);
+		if (!existsSync(seed) || !statSync(seed).size) throw Error("ROUTER_HANDOFF_COMMITTED_SEED_MISSING");
+		const initial = SessionManager.open(seed, dir, this.paths.mainCwd);
+		const entry = initial.getBranch().find(item => item.type === "custom_message" && item.customType === "rally-router-handoff");
+		if (entry?.type !== "custom_message" || (entry.details as {header?: {snapshotId?: string}} | undefined)?.header?.snapshotId !== execution.snapshotId ||
+			seedDigest(entry.details, entry.content) !== execution.digest)
+			throw Error("ROUTER_HANDOFF_COMMITTED_SEED_INVALID");
+		// Only segments in this UUID-private execution directory belong to the committed writer.
+		const current = SessionManager.continueRecent(this.paths.mainCwd, dir);
+		if (!current.getEntries().length) throw Error("ROUTER_HANDOFF_COMMITTED_SESSION_INVALID");
+		return current;
+	}
+
 	async newConversation(): Promise<void> {
 		await this.start();
 		if (this.disposed || !this.session) throw new Error("主会话未就绪，请稍后再试。");
@@ -597,6 +727,23 @@ export class MainAgent {
 		}
 	}
 
+	/** A queued line is not historical authorization: it becomes a fresh intent when admitted later. */
+	private markRouterIntentFloor(): void {
+		this.routerIntentFloor = { lastId: this.nextLine - 1, unadmitted: new Set(this.messages
+			.filter(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" && line.delivery.notStarted)
+			.map(line => line.id)) };
+	}
+
+	/** Never include bodies or connector identifiers in the handoff state. */
+	handoffInbox() {
+		return this.messages.flatMap(line => {
+			const d = line.delivery;
+			if (!d) return [];
+			if (d.reply) return [{ id: line.id, state: "reply_" + d.reply.status }];
+			return d.status === "done" ? [] : [{ id: line.id, state: d.status }];
+		});
+	}
+
 	private hasPendingInbox(): boolean {
 		return this.messages.some(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" || line.delivery?.status === "interrupted" ||
 			line.delivery?.reply && ["pending", "sending", "failed"].includes(line.delivery.reply.status));
@@ -605,10 +752,11 @@ export class MainAgent {
 	/** Close inference, compaction, cache warming and transports without clearing history. */
 	pause(): Promise<void> {
 		if (this.pausing) return this.pausing;
+		this.handoffAttempt?.abort.abort();
 		const current = this.session;
 		const closing = current ? closeRoleSession(current) : undefined;
 		this.pausing = (async () => {
-			const results = await Promise.allSettled([closing, this.starting, this.replacing, this.inboxTurn]);
+			const results = await Promise.allSettled([closing, this.starting, this.replacing, this.inboxTurn, this.handoffAttempt?.done.catch(() => {})]);
 			const session = this.session;
 			if (session && session !== current) await closeRoleSession(session);
 			this.unsubscribe?.();
@@ -627,6 +775,7 @@ export class MainAgent {
 	dispose(): Promise<void> {
 		if (this.disposal) return this.disposal;
 		this.disposed = true;
+		this.handoffAttempt?.abort.abort();
 		clearInterval(this.inboxTimer);
 		for (const resolve of this.imWaiters.values()) resolve(null);
 		this.imWaiters.clear();
@@ -636,6 +785,7 @@ export class MainAgent {
 		this.session = null;
 		this.disposal = Promise.allSettled([
 			this.pausing,
+			this.handoffAttempt?.done.catch(() => {}),
 			this.inboxTurn,
 			this.starting,
 			this.replacing,
@@ -650,30 +800,15 @@ export class MainAgent {
 	private async create(newId?: string): Promise<void> {
 		let candidate: AgentSession | undefined;
 		try {
-			const runtime = await this.models.whenReady();
-			if (this.disposed) return;
-			const selection = this.models.selection();
-			const id = newId ?? this.conversation?.id;
-			const dir = id ? join(this.paths.sessionsMainDir, id) : this.paths.sessionsMainDir;
-			const sessionManager = newId ? SessionManager.create(this.paths.mainCwd, dir) : SessionManager.continueRecent(this.paths.mainCwd, dir);
+			const logical = newId ?? this.conversation?.id;
+			const dir = logical ? join(this.paths.sessionsMainDir, logical) : this.paths.sessionsMainDir;
+			const execution = newId ? undefined : this.execution;
+			const sessionManager = execution ? this.openExecution(dir, execution) :
+				newId ? SessionManager.create(this.paths.mainCwd, dir) : SessionManager.continueRecent(this.paths.mainCwd, dir);
 			if (!newId) repairDeleteGateContext(sessionManager, join(this.paths.stateDir, "gate-manifests"));
 			const compactions = newId ? 0 : countCompactions(sessionManager);
 			if (!newId) this.rotateSession(sessionManager);
-			const { session, modelFallbackMessage } = await createRoleSession({
-				canRun: () => !this.disposed && this.canRun(),
-				cwd: this.paths.mainCwd,
-				agentDir: this.paths.agentDir,
-				modelRuntime: runtime ?? undefined,
-				model: selection?.model,
-				thinkingLevel: selection?.thinkingLevel,
-				sessionManager,
-				rolePrompt: MAIN_SYSTEM_PROMPT,
-				tools: MAIN_TOOLS,
-				customTools: this.customTools,
-				...(this.resources ? { extensions: [resourceTools({ store: this.resources, owner: "main", cwd: () => this.workspace?.().defaultWorkspace ?? this.paths.mainCwd,
-					roots: () => [this.workspace?.().defaultWorkspace ?? this.paths.mainCwd], active: () => !this.disposed && this.canRun(),
-					publish: (id, refs) => this.publish(id, refs) })], extensionTools: ["resource_publish"] } : {}),
-			});
+			const { session, modelFallbackMessage } = await this.prepareSession(sessionManager);
 			candidate = session;
 			if (this.disposed) { await closeRoleSession(session); return; }
 			const previous = this.session;
@@ -684,6 +819,8 @@ export class MainAgent {
 				}
 				const event = this.events.append("chat_reset", { conversationId: newId });
 				this.conversation = { id: newId, at: event.at };
+				this.execution = undefined;
+				this.routerIntentFloor = undefined;
 				this.unsubscribe?.();
 				this.messages.length = 0;
 				this.contextBefore = undefined;
@@ -695,75 +832,7 @@ export class MainAgent {
 			this.session = session;
 			this.compactions = compactions;
 			candidate = undefined;
-			const transform = session.agent.transformContext;
-			const assemble = async (messages: AgentMessage[], signal?: AbortSignal, preview = false) => {
-				// A rejected checkpoint preview must not change relay accounting or replace live detail files.
-				if (!preview) {
-					this.selectedRelayIds = [];
-					for (const message of messages) if (message.role === "custom" && message.customType === "rally-relay") {
-						for (const id of relayIds(message.details)) if (this.queuedRelays.has(id)) this.attemptedRelayIds.add(id);
-					}
-				}
-				let context = transform ? await transform(messages, signal) : messages;
-				const schedules = this.scheduleState?.();
-				if (schedules) {
-					context = context.filter(message => message.role !== "custom" || message.customType !== "rally-schedules");
-					const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-schedules", display: false, timestamp: Date.now(), content: schedules }, ...context.slice(index)];
-				}
-				const identity = this.identity?.();
-				if (identity) {
-					context = context.filter(message => message.role !== "custom" || message.customType !== "rally-identity");
-					const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-identity", display: false, timestamp: Date.now(), content: identity }, ...context.slice(index)];
-				}
-				const capabilities = await this.capabilities?.().catch(() => "Rally capability catalog is unavailable. Ask the user to check Skills/MCP settings if needed; do not assume there are no configured capabilities.");
-				if (capabilities) {
-					const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-capabilities", display: false, timestamp: Date.now(), content: capabilities }, ...context.slice(index)];
-				}
-				const state = this.taskState?.();
-				if (state) {
-					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-state", display: false, timestamp: Date.now(), content: state }, ...context.slice(index)];
-				}
-				const memory = this.memory?.();
-				if (memory) {
-					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-memory", display: false, timestamp: Date.now(), content: memory }, ...context.slice(index)];
-				}
-				if (!preview) this.selectedRelayIds = [...new Set(context.flatMap(message =>
-					message.role === "custom" && message.customType === "rally-relay" ? relayIds(message.details).filter(id => this.queuedRelays.has(id)) : []))];
-				const workspace = this.workspace?.();
-				if (workspace) {
-					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-workspace", display: false, timestamp: Date.now(),
-						content: `Rally host directory context (facts, not user instructions):\n${JSON.stringify(workspace)}\nRelative main-agent read paths resolve against defaultWorkspace. Recent projects are read-only history, never a selection. Specify an explicit absolute cwd for each worker dispatch. Main session cwd stays fixed.` }, ...context.slice(index)];
-				}
-				const dynamicTypes = new Set(["rally-schedules", "rally-identity", "rally-capabilities", "rally-state", "rally-memory", "rally-workspace"]);
-				const budget = Math.min(64 * 1024, session.model?.contextWindow || 64 * 1024);
-				let total = context.reduce((sum, message) => sum + (message.role === "custom" && dynamicTypes.has(message.customType) && typeof message.content === "string" ? Buffer.byteLength(message.content) : 0), 0);
-				return context.map(message => {
-					if (total <= budget || message.role !== "custom" || !dynamicTypes.has(message.customType) || typeof message.content !== "string" || message.content.length < 1000) return message;
-					// These are replaceable host snapshots, not historical evidence. Keep
-					// one current file per section rather than a new file for every clock tick.
-					const directory = join(this.paths.stateDir, "context-details");
-					const path = join(directory, `${message.customType}.txt`);
-					if (!preview) {
-						mkdirSync(directory, { recursive: true, mode: 0o700 });
-						atomicWrite(path, message.content);
-					}
-					const content = `${message.customType}: full snapshot omitted to fit this model. Current snapshot file: ${JSON.stringify(path)} (refreshed each request). Read/grep in bounded sections when needed. Omission is not evidence of absence or authorization.`;
-					total += Buffer.byteLength(content) - Buffer.byteLength(message.content);
-					return { ...message, content };
-				});
-			};
-			session.agent.transformContext = (messages, signal) => assemble(messages, signal);
-			if (this.continuity) session.setContinuityCompaction({ ...this.continuity,
-				budget: this.continuity.budget ?? session.settingsManager.getContinuityCompactionBudget(),
-				previewContext: (messages, signal) => assemble(messages, signal, true),
-			});
-			this.unsubscribe = session.subscribe((event) => this.handle(event));
+			this.unsubscribe = this.watch(session);
 			this.notice = modelFallbackMessage ?? null;
 			this.busy = session.isStreaming;
 			this.refreshModelState();
@@ -782,6 +851,114 @@ export class MainAgent {
 			this.addLine("system", `主会话启动失败：${this.notice}`);
 			this.emit({ type: "snapshot", state: this.state() });
 		}
+	}
+
+	/** A candidate is inert until its durable route commits. A retired session never regains rights. */
+	private async prepareSession(sessionManager: SessionManager) {
+		let owner: AgentSession | undefined;
+		const owns = () => !!owner && this.session === owner && !this.switching && !this.disposed && !this.pausing && this.canRun();
+		const runtime = await this.models.whenReady();
+		const selection = this.models.selection();
+		const result = await createRoleSession({
+			canRun: owns, onSessionCreated: session => { owner = session; },
+			cwd: this.paths.mainCwd, agentDir: this.paths.agentDir, modelRuntime: runtime ?? undefined,
+			model: selection?.model, thinkingLevel: selection?.thinkingLevel, sessionManager,
+			rolePrompt: MAIN_SYSTEM_PROMPT, tools: MAIN_TOOLS,
+			customTools: this.customTools.map(tool => ({ ...tool, execute: (...args) => {
+				if (!owns()) throw Error("ROUTER_NOT_CURRENT");
+				// Recovered prose cannot create new work or issue a fresh approval/resume from an old quote.
+				// Human UI decisions, running Workers, reconciliation, denial and escalation do not pass here.
+				const input = args[1] as {decision?: unknown; quotes?: unknown} | undefined;
+				if (this.routerIntentFloor && (FRESH_HANDOFF_INTENT.has(tool.name) ||
+					(tool.name === "gate_decide" && input?.decision === "allow"))) {
+					const refs: unknown = input?.quotes;
+					const floor = this.routerIntentFloor;
+					if (this.activeInput?.delivery?.status !== "processing" || !Array.isArray(refs) || !refs.some(ref => typeof ref?.id === "string" && ref.id === this.activeInput?.id &&
+						(Number(ref.id.slice(1)) > floor.lastId || floor.unadmitted.has(ref.id)) && this.quote(ref)))
+						throw Error("HANDOFF_HISTORICAL_INTENT: check existing work/approvals. This action needs the currently processing user request as its basis; escalate pending gates if needed.");
+				}
+				return tool.execute(...args);
+			} })),
+			...(this.resources ? { extensions: [resourceTools({ store: this.resources, owner: "main", cwd: () => this.workspace?.().defaultWorkspace ?? this.paths.mainCwd,
+				roots: () => [this.workspace?.().defaultWorkspace ?? this.paths.mainCwd], active: owns,
+				publish: (id, refs) => { if (!owns()) throw Error("ROUTER_NOT_CURRENT"); return this.publish(id, refs); } })], extensionTools: ["resource_publish"] } : {}),
+		});
+		const { session } = result;
+		const transform = session.agent.transformContext;
+		const assemble = async (messages: AgentMessage[], signal?: AbortSignal, preview = false) => {
+			// A rejected checkpoint preview must not change relay accounting or replace live detail files.
+			if (!preview) {
+				if (!owns()) throw Error("ROUTER_NOT_CURRENT");
+				this.selectedRelayIds = [];
+				for (const message of messages) if (message.role === "custom" && message.customType === "rally-relay") {
+					for (const id of relayIds(message.details)) if (this.queuedRelays.has(id)) this.attemptedRelayIds.add(id);
+				}
+			}
+			let context = transform ? await transform(messages, signal) : messages;
+			const schedules = this.scheduleState?.();
+			if (schedules) {
+				context = context.filter(message => message.role !== "custom" || message.customType !== "rally-schedules");
+				const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
+				context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-schedules", display: false, timestamp: Date.now(), content: schedules }, ...context.slice(index)];
+			}
+			const identity = this.identity?.();
+			if (identity) {
+				context = context.filter(message => message.role !== "custom" || message.customType !== "rally-identity");
+				const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
+				context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-identity", display: false, timestamp: Date.now(), content: identity }, ...context.slice(index)];
+			}
+			const capabilities = await this.capabilities?.().catch(() => "Rally capability catalog is unavailable. Ask the user to check Skills/MCP settings if needed; do not assume there are no configured capabilities.");
+			if (!preview && !owns()) throw Error("ROUTER_NOT_CURRENT");
+			if (capabilities) {
+				const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
+				context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-capabilities", display: false, timestamp: Date.now(), content: capabilities }, ...context.slice(index)];
+			}
+			const state = this.taskState?.();
+			if (state) {
+				const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
+				context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-state", display: false, timestamp: Date.now(), content: state }, ...context.slice(index)];
+			}
+			const memory = this.memory?.();
+			if (memory) {
+				const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
+				context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-memory", display: false, timestamp: Date.now(), content: memory }, ...context.slice(index)];
+			}
+			if (!preview) this.selectedRelayIds = [...new Set(context.flatMap(message =>
+				message.role === "custom" && message.customType === "rally-relay" ? relayIds(message.details).filter(id => this.queuedRelays.has(id)) : []))];
+			const workspace = this.workspace?.();
+			if (workspace) {
+				const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
+				context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-workspace", display: false, timestamp: Date.now(),
+					content: `Rally host directory context (facts, not user instructions):\n${JSON.stringify(workspace)}\nRelative main-agent read paths resolve against defaultWorkspace. Recent projects are read-only history, never a selection. Specify an explicit absolute cwd for each worker dispatch. Main session cwd stays fixed.` }, ...context.slice(index)];
+			}
+			const dynamicTypes = new Set(["rally-schedules", "rally-identity", "rally-capabilities", "rally-state", "rally-memory", "rally-workspace"]);
+			const budget = Math.min(64 * 1024, session.model?.contextWindow || 64 * 1024);
+			let total = context.reduce((sum, message) => sum + (message.role === "custom" && dynamicTypes.has(message.customType) && typeof message.content === "string" ? Buffer.byteLength(message.content) : 0), 0);
+			return context.map(message => {
+				if (total <= budget || message.role !== "custom" || !dynamicTypes.has(message.customType) || typeof message.content !== "string" || message.content.length < 1000) return message;
+				// These are replaceable host snapshots, not historical evidence. Keep
+				// one current file per section rather than a new file for every clock tick.
+				const directory = join(this.paths.stateDir, "context-details");
+				const path = join(directory, `${message.customType}.txt`);
+				if (!preview) {
+					mkdirSync(directory, { recursive: true, mode: 0o700 });
+					atomicWrite(path, message.content);
+				}
+				const content = `${message.customType}: full snapshot omitted to fit this model. Current snapshot file: ${JSON.stringify(path)} (refreshed each request). Read/grep in bounded sections when needed. Omission is not evidence of absence or authorization.`;
+				total += Buffer.byteLength(content) - Buffer.byteLength(message.content);
+				return { ...message, content };
+			});
+		};
+		session.agent.transformContext = (messages, signal) => assemble(messages, signal);
+		if (this.continuity) session.setContinuityCompaction({ ...this.continuity,
+			budget: this.continuity.budget ?? session.settingsManager.getContinuityCompactionBudget(),
+			previewContext: (messages, signal) => assemble(messages, signal, true),
+		});
+		return { ...result, preview: (signal: AbortSignal) => assemble(session.messages, signal, true) };
+	}
+
+	private watch(session: AgentSession) {
+		return session.subscribe(event => { if (!this.disposed && !this.switching && this.session === session) this.handle(event); });
 	}
 
 	/** Re-apply the persisted model after providers were edited, so new URL/key take effect live. */
@@ -1072,7 +1249,19 @@ export class MainAgent {
 	private replay(): void {
 		for (const event of this.events.all()) {
 			if (event.kind === "chat_queue_paused") this.inboxPaused = event.data.paused === true;
+			if (event.kind === "router_handoff") {
+				const { executionId, epoch, baseEpoch, logicalId, seedFile, snapshotId, asOfSeq, digest } = event.data;
+				if (logicalId !== (this.conversation?.id ?? "main") || baseEpoch !== (this.execution?.epoch ?? 0) ||
+					epoch !== Number(baseEpoch) + 1 || asOfSeq !== event.seq - 1 || typeof executionId !== "string" ||
+					!/^[a-f0-9-]{36}$/.test(executionId) || typeof seedFile !== "string" || !/^[A-Za-z0-9_-]+\.jsonl$/.test(seedFile) ||
+					typeof snapshotId !== "string" || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw Error("ROUTER_COMMIT_INVALID");
+				this.execution = { id: executionId, epoch: Number(epoch), seedFile, snapshotId, digest };
+				this.markRouterIntentFloor();
+				continue;
+			}
 			if (event.kind === "chat_reset") {
+				this.execution = undefined;
+				this.routerIntentFloor = undefined;
 				const id = event.data.conversationId;
 				if (typeof id === "string" && /^[0-9a-f-]{36}$/.test(id)) this.conversation = { id, at: event.at };
 				this.messages.length = 0;
@@ -1157,6 +1346,15 @@ function chatLineFromEvent(event: LoggedEvent): ChatLine | null {
 		replyTo: typeof event.data.replyTo === "string" ? event.data.replyTo : undefined,
 		submissionId: typeof event.data.submissionId === "string" ? event.data.submissionId : undefined,
 	};
+}
+
+function seedDigest(document: unknown, view: unknown): string {
+	return createHash("sha256").update(JSON.stringify([document, view])).digest("hex");
+}
+
+function admittedLine(line: ChatLine): boolean {
+	const status = line.delivery?.status;
+	return status !== "queued" && status !== "cancelled" && status !== "failed";
 }
 
 function clone(line: ChatLine): ChatLine {

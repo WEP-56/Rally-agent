@@ -209,6 +209,21 @@ export class Supervisor {
 				toolProviders: this.toolProviders,
 				segmentBytes: options.mainSegmentBytes,
 				segmentCompactions: options.mainSegmentCompactions,
+				onRouterChanged: () => this.relay.routerChanged(),
+				handoffRuntime: () => {
+					const all = this.store.list(), live = all.filter(t => !t.ended && !t.archivedAt);
+					return {
+						tasks: live.map(t => ({ id: t.id, state: taskView(t).status, runId: t.runs.at(-1)?.id })),
+						gates: live.flatMap(t => (t.gates ?? []).map(g => ({ id: g.id, taskId: t.id, runId: g.runId,
+							state: g.decision?.value ?? (g.expiresAt <= Date.now() ? "expired" : "pending") }))),
+						jobs: live.flatMap(t => (t.jobs ?? []).map(j => ({ id: j.id, taskId: t.id, runId: j.runId, state: j.status }))),
+						operations: all.flatMap(t => this.store.operations.list(t.id).filter(op => !!op.signature &&
+							(!t.ended || op.state === "running" || op.state === "unknown")).map(op => ({
+								id: op.id, taskId: t.id, runId: op.runId, state: op.state }))),
+						schedules: this.schedules.list().map(s => ({ id: s.id, state: (s.enabled ? "enabled:" : "paused:") + (s.revision ?? 1) })),
+						inbox: this.main.handoffInbox(), relays: this.relay.handoffState(),
+					};
+				},
 				continuity: contextContinuity({ models: this.models, events: this.events, tasks: this.store,
 					cwd: paths.mainCwd, agentDir: paths.agentDir, canRun: () => !this.disposed && this.inactivity.canRun(),
 					selected: () => this.coachSettings.state().enabled ? this.coachSettings.state().model : null }),

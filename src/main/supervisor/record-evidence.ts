@@ -44,7 +44,7 @@ function chat(event: LoggedEvent) {
 	};
 }
 function modelVisible(status: ChatDelivery["status"] | undefined) {
-	return status !== "queued" && status !== "cancelled" && status !== "failed";
+	return status === undefined || status === "done" || status === "processing" || status === "interrupted";
 }
 function taskSource(task: Task) {
 	return {
@@ -147,6 +147,7 @@ type EvidenceUserEvent = {
 	firstSeq: number;
 	id: string;
 	status: ChatDelivery["status"] | undefined;
+	attachmentCount?: number;
 	text: string;
 	ref?: string;
 };
@@ -155,6 +156,7 @@ export interface EvidenceCohort {
 	asOfSeq: number;
 	afterSeq: number;
 	userEvents: EvidenceUserEvent[];
+	latestAdmitted?: EvidenceUserEvent;
 	activeRevisions: { fromSeq: number | null; userEvents: EvidenceUserEvent[]; coverage: string };
 	activeGoals: {
 		id: string;
@@ -189,11 +191,16 @@ export function collectEvidence(
 		string,
 		{ firstSeq: number; event: LoggedEvent; source: NonNullable<ReturnType<typeof chat>> }
 	>();
+	const hiddenChatIds = new Set<string>();
 	const taskEvents = new Map<string, { event: LoggedEvent; task: Task; firstSeq: number }>();
 	const ops = new Map<string, Map<string, WorkerOperation>>();
 	for (const event of all) {
+		const source = chat(event);
+		if (source?.role === "user") {
+			if (modelVisible(source.status)) hiddenChatIds.delete(source.id);
+			else hiddenChatIds.add(source.id);
+		}
 		if (event.seq > reset) {
-			const source = chat(event);
 			if (source?.role === "user") {
 				const firstSeq = latestUser.get(source.id)?.firstSeq ?? event.seq;
 				latestUser.set(source.id, { firstSeq, event, source });
@@ -221,8 +228,11 @@ export function collectEvidence(
 			firstSeq,
 			id: source.id,
 			status: source.status,
-			text: source.text,
-			...(modelVisible(source.status) ? { ref: pointer("chat", event.seq, 0, source) } : {}),
+			text: modelVisible(source.status) ? source.text : "",
+			...(modelVisible(source.status) ? {
+				ref: pointer("chat", event.seq, 0, source),
+				...(source.attachments.length ? { attachmentCount: source.attachments.length } : {}),
+			} : {}),
 		}));
 	const userEvents = allUserEvents.filter((event) => event.seq > floor);
 	let activeFromSeq: number | null = null;
@@ -250,11 +260,17 @@ export function collectEvidence(
 		const ref = frozen ? pointer("task", frozen.event.seq, 0, frozen.source) : undefined;
 		if (!ref) gaps.push(`No durable task source: ${task.id}`);
 		const evidenceRef = taskEvidenceRefs(frozen);
-		const quotes = current.quotes.map((quote) => ({
+		// Legacy task records may contain a frozen copy of a now-hidden inbox message.
+		const visibleQuote = (quote: Task["quotes"][number]) => !hiddenChatIds.has(quote.messageId);
+		const visibleInputs = current.inputs.filter(input => input.quotes?.every(visibleQuote) !== false);
+		const visibleQuotes = current.quotes.filter(visibleQuote);
+		if (visibleQuotes.length !== current.quotes.length || visibleInputs.length !== current.inputs.length)
+			gaps.push(`A task requirement is no longer visible: ${task.id}`);
+		const quotes = visibleQuotes.map((quote) => ({
 			...structuredClone(quote),
 			ref: evidenceRef(quote),
 		}));
-		const inputs = current.inputs.map((input) => ({
+		const inputs = visibleInputs.map((input) => ({
 			...structuredClone(input),
 			ref: evidenceRef(input),
 			quotes: input.quotes?.map((quote) => ({ ...structuredClone(quote), ref: evidenceRef(quote) })),
@@ -287,7 +303,7 @@ export function collectEvidence(
 		coverage:
 			"Additional current-conversation user records from the earliest active goal's linked quote or durable task creation; not automatically linked to that goal. Earlier unlinked amendments before a chat reset are not covered.",
 	};
-	return { asOfSeq, afterSeq: floor, userEvents, activeRevisions, activeGoals, gaps };
+	return { asOfSeq, afterSeq: floor, userEvents, latestAdmitted: allUserEvents.findLast(event => !!event.ref), activeRevisions, activeGoals, gaps };
 }
 
 /** A small supplementary sample, never a replacement for the complete user cohort above. */
@@ -319,7 +335,7 @@ export function collectSupportingEvidence(events: EventLog, store: TaskStore, af
 			? store.get(taskId)
 				? [event.data.call as ToolCall]
 				: []
-			: source && Array.isArray(event.data.toolCalls)
+			: source?.role === "assistant" && Array.isArray(event.data.toolCalls)
 				? (event.data.toolCalls as ToolCall[])
 				: [];
 		for (const [index, call] of calls.entries()) {
@@ -393,6 +409,19 @@ export function readRecord(events: EventLog, store: TaskStore, input: Static<typ
 		const original = originalTask(event);
 		const selected = original && store.get(original.id) ? taskRecords(taskSource(original))[index] : undefined;
 		if (!selected) return { status: "missing" as const };
+		const quotes = "messageId" in selected ? [selected] : [
+			...(selected.quotes ?? []),
+			...("inputs" in selected ? selected.inputs.flatMap(input => input.quotes ?? []) : []),
+		];
+		const pendingIds = new Set(quotes.map(quote => quote.messageId));
+		if (pendingIds.size) {
+			const all = events.all();
+			for (let i = all.length - 1; i >= 0 && pendingIds.size; i--) {
+				const row = all[i];
+				if (row.kind !== "chat_message" || row.data.role !== "user" || !pendingIds.delete(`#${row.data.n}`)) continue;
+				if (!modelVisible(chat(row)?.status)) return { status: "missing" as const };
+			}
+		}
 		source = selected;
 		text = "messageId" in selected ? selected.text : JSON.stringify(source);
 	} else {
