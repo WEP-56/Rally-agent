@@ -440,7 +440,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 	});
 	it("releases the lock and partial snapshot timer when construction fails", async () => {
 		const { paths, supervisor } = await setup(); await supervisor.dispose();
-		vi.spyOn(TaskSnapshot.prototype, "replay").mockImplementationOnce(() => { throw new Error("fixture replay failure"); });
+		vi.spyOn(TaskSnapshot.prototype, "recover").mockImplementationOnce(() => { throw new Error("fixture replay failure"); });
 		const dispose = vi.spyOn(TaskSnapshot.prototype, "dispose");
 		expect(() => new Supervisor(paths, { emitChat: () => {}, emitTask: () => {} })).toThrow("fixture replay failure");
 		expect(dispose).toHaveBeenCalledWith(false);

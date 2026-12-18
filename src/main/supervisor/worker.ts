@@ -232,7 +232,7 @@ export class WorkerManager {
 		const providers = this.options.toolProviders, resources = this.options.resources;
 		const browserFiles = resources ? { store: resources,
 			allowedIds: () => [...task.quotes, ...task.inputs.flatMap(input => input.quotes ?? [])].flatMap(quote => quote.attachments?.map(ref => ref.id) ?? [])
-				.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.timeline(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
+				.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.attachedTools(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
 			publish: (id: string, refs: ResourceRef[]) => this.publish(task, run, id, refs) } : undefined;
 		// Bound to these host-owned definitions, never to a tool's description,
 		// request method, MCP annotations or a model-supplied read-only flag.
@@ -256,7 +256,7 @@ export class WorkerManager {
 			extensions: [...mcp.extensions, ...(this.options.resources ? [resourceTools({ store: this.options.resources, owner: `task:${task.id}`, cwd: () => task.cwd,
 				roots: () => [task.cwd, task.outputDir], active: networkHost.isActive,
 				allowedIds: () => [...task.quotes, ...task.inputs.flatMap(input => input.quotes ?? [])].flatMap(quote => quote.attachments?.map(ref => ref.id) ?? [])
-					.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.timeline(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
+					.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.attachedTools(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
 				publish: (id, refs) => this.publish(task, run, id, refs) })] : [])].map(observeExtension),
 			extensionTools: [...mcp.extensionTools, ...(this.options.resources ? ["resource_publish"] : [])],
 			tools: [],
@@ -576,7 +576,7 @@ export class WorkerManager {
 		worker.lastActivity = this.now();
 		const { store } = this.options;
 		const id = `${worker.toolPrefix}${update.id}`;
-		const previous = store.timeline(worker.taskId).find(call => call.id === id);
+		const previous = store.tool(worker.taskId, id);
 		const status = update.status ?? previous?.status ?? "running";
 		const finished = status === "ok" || status === "error";
 		store.recordTool(worker.taskId, {
@@ -596,7 +596,7 @@ export class WorkerManager {
 	}
 
 	private publish(task: Task, run: TaskRun, toolCallId: string, refs: ResourceRef[]): void {
-		const call = this.options.store.timeline(task.id).find(call => call.id === `${run.id}:${toolCallId}`);
+		const call = this.options.store.tool(task.id, `${run.id}:${toolCallId}`);
 		if (!call) return; // A nested MCP call is attached to its visible parent instead.
 		this.options.resources?.().retain(`task:${task.id}`, refs.map(ref => ref.id));
 		this.options.store.recordTool(task.id, { ...call, attachments: [...new Map([...(call.attachments ?? []), ...refs].map(ref => [ref.id, ref])).values()] });
@@ -604,12 +604,7 @@ export class WorkerManager {
 
 	/** A paused run reuses its ID, so new messages must follow its persisted sequence. */
 	private messageSequence(taskId: string, runId: string): number {
-		const prefix = `${runId}:assistant:`;
-		let sequence = 0;
-		for (const message of this.options.store.assistantMessages(taskId)) {
-			if (message.id.startsWith(prefix)) sequence = Math.max(sequence, Number(message.id.slice(prefix.length)) || 0);
-		}
-		return sequence;
+		return this.options.store.lastMessageSequence(taskId, runId);
 	}
 
 	private now(): number { return this.options.watchdogNow?.() ?? performance.now(); }
@@ -761,7 +756,7 @@ export class WorkerManager {
 				return;
 			case "tool_execution_end":
 				{
-					const call = this.options.store.timeline(worker.taskId).find((item) => item.id === `${worker.runId}:${event.toolCallId}`);
+					const call = this.options.store.tool(worker.taskId, `${worker.runId}:${event.toolCallId}`);
 					if (call) this.options.store.recordTool(worker.taskId, { ...call, status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result), evidence: this.options.store.captureToolEvidence(event.result) });
 				}
 				this.finishTool(worker);
@@ -892,11 +887,9 @@ export class WorkerManager {
 	}
 
 	private interruptTools(worker: Worker): void {
-		for (const call of this.options.store.timeline(worker.taskId)) {
-			if (call.runId === worker.runId && call.endedAt === undefined && (call.status === "running" || call.status === "interrupted")) {
-				try { this.options.store.recordTool(worker.taskId, { ...call, status: "interrupted", endedAt: Date.now() }); }
+		for (const call of this.options.store.unclosedTools(worker.taskId, worker.runId)) {
+			try { this.options.store.recordTool(worker.taskId, { ...call, status: "interrupted", endedAt: Date.now() }); }
 				catch (error) { this.closeErrors.push(error); }
-			}
 		}
 	}
 

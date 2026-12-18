@@ -106,11 +106,11 @@ function readTaskView(store: TaskStore, task: Task, params: TaskReadParams): Rec
 		}
 		case "timeline": {
 			// Tool inputs are bounded summaries; outputs and full worker messages are excluded.
-			const { items, ...paging } = page(store.timeline(task.id).reverse().map(({ output: _output, evidence: _evidence, ...call }) => call), params);
-			return { timeline: items, ...paging };
+			const { items, ...paging } = store.toolPage(task.id, params.offset ?? 0, params.limit ?? 20);
+			return { timeline: items.map(({output: _output, evidence: _evidence, ...call}) => call), ...paging };
 		}
 		case "files": {
-			const { items, ...paging } = page(store.access(task.id), params);
+			const { items, ...paging } = store.accessPage(task.id, params.offset ?? 0, params.limit ?? 20);
 			const { items: changedFiles, ...changedFilesPaging } = page(task.changedFiles ?? [], params);
 			return { accesses: items, changedFiles, changedFilesPaging, outputDir: task.outputDir,
 				coverage: { writes: "successful write/edit only", reads: "successful read/grep/find/ls only", git: "attempted repository command scope; not exact changed files", shell: "unknown", network: "fetch_page/http_request/world_location/world_weather explicit hosts, methods and redirect hops; git resolved remote hosts and github repository hosts; attempts, not confirmed traffic; gh discovery, proxy traffic, MCP and arbitrary shell effects not tracked", deletes: "successful file_delete entries only", jobs: "background shell job IDs; process effects unknown", services: "registered service IDs; process effects unknown", history: "legacy accesses not backfilled" }, ...paging };

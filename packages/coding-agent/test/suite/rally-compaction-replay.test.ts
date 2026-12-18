@@ -46,10 +46,10 @@ function draft(sources: Source[], stage: string, state = "Check live task state 
 	};
 }
 
-async function fixture() {
+async function fixture({ contextWindow = 32768, maxTokens = 2048 } = {}) {
 	vi.stubEnv("PI_OFFLINE", "1");
 	const provider = "continuity-replay";
-	const harness = await createHarness({ provider, models: [{ id: "main", contextWindow: 32768, maxTokens: 2048 }] });
+	const harness = await createHarness({ provider, models: [{ id: "main", contextWindow, maxTokens }] });
 	cleanups.push(() => harness.cleanup());
 	const paths = resolveRallyPaths(join(harness.tempDir, "home"));
 	ensureRallyDirs(paths);
@@ -289,7 +289,7 @@ describe("persistent continuity replay (offline host invariants)", () => {
 				if (!("requiredReview" in payload)) return fauxAssistantMessage(JSON.stringify(draft(payload.required, "ROLLING_" + stage)));
 				coaches.push(payload);
 				const required = payload.evidence.filter(source => payload.protectedRefs.includes(source.ref));
-				const reviewed = payload.evidence.find(source => source.ref === originRef);
+				const reviewed = payload.evidence.find(source => source.text === original);
 				const candidate = draft([...new Map([...required, ...(reviewed ? [reviewed] : [])].map(source => [source.ref, source])).values()], "COACH_" + stage);
 				if (reviewed) candidate.sections.requirements[0].text = "周报只做草稿，不得发送；精确限制回查用户原话。";
 				return fauxAssistantMessage(JSON.stringify({ ...candidate, reviewed: payload.requiredReview }));
@@ -309,8 +309,11 @@ describe("persistent continuity replay (offline host invariants)", () => {
 		expect(coaches[1].coveredSince).toBe(firstVerifiedThrough);
 		expect(coaches[1].asOfSeq).toBeGreaterThan(firstVerifiedThrough!);
 		expect(coaches[1].userEvents).not.toContainEqual(expect.objectContaining({ id: originId }));
-		expect(coaches[1].requiredReview).toContain(originRef);
-		expect(coaches[1].evidence).toContainEqual(expect.objectContaining({ ref: originRef, text: original, role: "user" }));
+		const origin = coaches[1].evidence.find(source => source.text === original);
+		expect(origin).toMatchObject({ ref: expect.stringMatching(/^r\d+$/), text: original, role: "user" });
+		expect(coaches[1].requiredReview).toContain(origin?.ref);
+		const rebuilt = manager(conversationId).getBranch().findLast(item => item.type === "compaction");
+		expect((rebuilt?.details as { continuity: { verifiedRefs: string[] } }).continuity.verifiedRefs).toContain(originRef);
 		expect(JSON.stringify(manager(conversationId).buildSessionContext().messages)).toContain("周报只做草稿，不得发送");
 	}, 30000);
 
@@ -353,15 +356,32 @@ describe("persistent continuity replay (offline host invariants)", () => {
 		expect(captures.length).toBeGreaterThan(1);
 		expect(captures.flatMap(batch => batch.userEvents).slice(0, 3).map(({ status, id }) => [status, id]))
 			.toEqual([["queued", "#1"], ["cancelled", "#2"], ["failed", "#3"]]);
-		const allSourceText = captures.flatMap(batch => batch.evidence.filter(row => row.ref.startsWith("chat:")).map(row => row.text)).join("");
+		const allSourceText = captures.flatMap(batch => batch.evidence.filter(row => row.role?.startsWith("user")).map(row => row.text)).join("");
 		expect(allSourceText).toBe(sources.join(""));
 		expect(captures[0].evidence[0]).toMatchObject({ role: expect.stringContaining("frozen user quote from #10 at 123"), text: sources[0] });
 		for (const batch of captures) expect(batch.userEvents.every(event => !("text" in event))).toBe(true);
 		expect(result?.sections.requirements.map(row => row.text)).toEqual([sources[1], sources[3]]);
 		const ids = captures.flatMap(batch => batch.requiredReview);
 		expect(new Set(ids).size).toBe(ids.length);
+		const canonical = [
+			snapshot.evidence!.find(source => source.role?.startsWith("frozen user quote"))!.ref,
+			"user-event:1", "user-event:2", "user-event:3",
+			...snapshot.evidence!.filter(source => source.ref.startsWith("chat:")).flatMap(source => {
+				const chunks = captures.flatMap(page => page.evidence.filter(row => /^user \(slice /.test(row.role ?? "")));
+				return source.text === sources[2]
+					? chunks.map(chunk => source.ref + "@" + chunk.role!.match(/slice (\d+:\d+)/)![1])
+					: [source.ref];
+			}),
+			snapshot.evidence!.find(source => source.role?.startsWith("host operation"))!.ref,
+			"runtime:" + store.list()[0].id,
+		];
+		let offset = 0;
 		expect(result?.coverage).toEqual({ since: 0, through: snapshot.through, window: 32768, reviewed: ids.length,
-			batches: captures.map(batch => ({ units: batch.requiredReview.length, first: batch.requiredReview[0], last: batch.requiredReview.at(-1), digest: createHash("sha256").update(JSON.stringify(batch.requiredReview)).digest("hex") })) });
+			batches: captures.map(batch => {
+				const units = batch.requiredReview.length;
+				const refs = canonical.slice(offset, offset += units);
+				return { units, first: refs[0], last: refs.at(-1), digest: createHash("sha256").update(JSON.stringify(refs)).digest("hex") };
+			}) });
 		// The first page is never a checkpoint; losing the last id on a later page invalidates the whole pass.
 		harness.setResponses([accept, () => fauxAssistantMessage(JSON.stringify({ sections: {}, reviewed: [] }))]);
 		await expect(host.rebuild!(request)).rejects.toThrow("INCOMPLETE_REVIEW");
@@ -411,12 +431,12 @@ describe("persistent continuity replay (offline host invariants)", () => {
 			const raw = getMessageText(ctx.messages.findLast(message => message.role === "user")!);
 			expect(raw).not.toContain("PRIVATE_");
 			const page = JSON.parse(raw) as ContextCoachInput;
-			expect(page.evidence).toContainEqual(anchor);
+			expect(page.evidence).toEqual([{ ...anchor, ref: expect.stringMatching(/^r\d+$/) }]);
 			expect(page.userEvents).toEqual([
-				expect.objectContaining({ id: "#1", status: "done", reviewId: anchor.ref, attachmentCount: 1 }),
-				{ id: "#2", status: "cancelled", seq: 2, firstSeq: 2, reviewId: "user-event:2" },
+				expect.objectContaining({ id: "#1", status: "done", reviewId: page.evidence[0].ref, attachmentCount: 1 }),
+				{ id: "#2", status: "cancelled", seq: 2, firstSeq: 2, reviewId: expect.stringMatching(/^r\d+$/) },
 			]);
-			return fauxAssistantMessage(JSON.stringify({ ...draft([anchor], "attachment exists; binary unknown"), reviewed: page.requiredReview }));
+			return fauxAssistantMessage(JSON.stringify({ ...draft([...page.evidence], "attachment exists; binary unknown"), reviewed: page.requiredReview }));
 		}]);
 		await expect(host.rebuild!({ since: 0, snapshot, evidence: snapshot.evidence!, summaryBudget: 4096,
 			indexBudget: 1024, signal: AbortSignal.timeout(30_000) })).resolves.toMatchObject({ coverage: { reviewed: 2 } });
@@ -449,6 +469,50 @@ describe("persistent continuity replay (offline host invariants)", () => {
 		expect(snapshot.requiredSources).toHaveLength(91);
 		expect(new Set(result?.sections.requirements[0].refs)).toEqual(new Set(snapshot.requiredSources.map(row => row.ref)));
 		expect(result?.coverage?.batches[0].first).toMatch(/^task:/);
+	});
+
+	it("retains semantic headroom with 300 admitted user messages, one anchor, 128K input and 8192 output", async () => {
+		const { harness, paths, models } = await fixture({ contextWindow: 128000, maxTokens: 8192 });
+		const events = new EventLog(paths.eventsFile);
+		cleanups.push(() => events.close());
+		const store = new TaskStore(events, paths.workspaceDir, () => {});
+		for (let n = 1; n <= 300; n++) events.append("chat_message", {
+			n, role: "user", text: `Reconstruction datum ${n}: do not send, no effect is authorized.`, delivery: { status: "done" },
+		});
+		const host = contextContinuity({ models, events, tasks: store, cwd: paths.mainCwd, agentDir: paths.agentDir, canRun: () => true });
+		const snapshot = host.readSnapshot();
+		expect(snapshot.requiredSources).toHaveLength(1);
+		const canon = snapshot.evidence!.map(row => row.ref);
+		const oldFraming = Math.ceil(JSON.stringify(canon).length / 3) + 384;
+		expect(8192 - oldFraming).toBeLessThan(256);
+		const request = { since: 0, snapshot, evidence: snapshot.evidence!, summaryBudget: 8192, indexBudget: 1024, signal: AbortSignal.timeout(30_000) };
+		let calls = 0;
+		function answer(ctx: TranscriptContext, override?: (page: ContextCoachInput) => Partial<{ reviewed: readonly string[]; refs: readonly string[] }>) {
+			calls++;
+			const raw = getMessageText(ctx.messages.findLast(message => message.role === "user")!);
+			const page = JSON.parse(raw) as ContextCoachInput;
+			expect(page.evidence).toHaveLength(300);
+			expect(page.summaryBudget).toBeGreaterThanOrEqual(6000);
+			expect(page.requiredReview.every(id => /^r\d+$/.test(id))).toBe(true);
+			expect(page.requiredReview).toEqual(page.evidence.map(row => row.ref));
+			expect(new Set(page.requiredReview).size).toBe(300);
+			expect(raw).not.toContain("chat:300:0:");
+			const edited = override?.(page);
+			return fauxAssistantMessage(JSON.stringify({ sections: { focus: [], requirements: [{ text: "Never send", refs: edited?.refs ?? page.protectedRefs }],
+				state: [], decisions: [], open: [], lookup: [] }, reviewed: edited?.reviewed ?? page.requiredReview }));
+		}
+		harness.setResponses([ctx => answer(ctx)]);
+		const result = await host.rebuild!(request);
+		expect(calls).toBe(1);
+		expect(result?.sections.requirements[0].refs).toEqual([canon.at(-1)]);
+		expect(result?.coverage).toMatchObject({ reviewed: 300, batches: [{ units: 300, first: canon[0], last: canon.at(-1),
+			digest: createHash("sha256").update(JSON.stringify(canon)).digest("hex") }] });
+		harness.setResponses([ctx => answer(ctx, page => ({ reviewed: [...page.requiredReview.slice(0, -1), page.requiredReview[0]] }))]);
+		await expect(host.rebuild!(request)).rejects.toThrow("INCOMPLETE_REVIEW");
+		harness.setResponses([ctx => answer(ctx, page => ({ reviewed: [...page.requiredReview.slice(0, -1), canon.at(-1)!] }))]);
+		await expect(host.rebuild!(request)).rejects.toThrow("INCOMPLETE_REVIEW");
+		harness.setResponses([ctx => answer(ctx, () => ({ refs: [canon.at(-1)!] }))]);
+		await expect(host.rebuild!(request)).rejects.toThrow("INVALID_SOURCE");
 	});
 
 	it("does not commit a stale in-flight manual candidate after the user has changed the scope", async () => {

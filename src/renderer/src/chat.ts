@@ -1,11 +1,12 @@
 // Renderer-side mirror of the main conversation. Main owns the truth; this only applies pushed updates.
 
-import { useCallback, useEffect, useState } from "react";
-import type { ChatLine, ChatState } from "../../shared/ipc";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChatLine, ChatPage, ChatState } from "../../shared/ipc";
 import { IpcChannel } from "../../shared/ipc";
 import { applyChat } from "../../shared/cloud-state";
 import { cloudRead } from "./cloud-cache";
 
+const ARCHIVE_WINDOW = 240; // Six explicit backscroll pages; the host is the durable copy.
 const EMPTY: ChatState = {
 	messages: [],
 	header: { activity: null, showCompact: false, showNewConversation: false },
@@ -20,6 +21,9 @@ export interface ChatController {
 	inboxPaused?: boolean;
 	inactivity?: ChatState["inactivity"];
 	messages: ChatLine[];
+	moreHistory: boolean;
+	loadHistory(): Promise<void>;
+	clearHistory?: () => void;
 	header: ChatState["header"];
 	conversation?: ChatState["conversation"];
 	busy: boolean;
@@ -43,14 +47,48 @@ export function useChat(): ChatController {
 			if (event.type === "snapshot") snapshotReceived = true;
 			if (alive) setState((current) => applyChat(current, event));
 		});
-		void window.rally.chat.getState().then((snapshot) => {
-			if (alive && !snapshotReceived) setState(snapshot);
-		}).catch(() => {});
+		void window.rally.chat
+			.getState()
+			.then((snapshot) => {
+				if (alive && !snapshotReceived) setState(snapshot);
+			})
+			.catch(() => {});
 		return () => {
 			alive = false;
 			unsubscribe();
 		};
 	}, []);
+
+	const logical = state.conversation?.id ?? "main";
+	const [older, setOlder] = useState<ChatPage>();
+	const loading = useRef(false);
+	const currentLogical = useRef(logical);
+	currentLogical.current = logical;
+	const history = older?.conversationId === logical ? older : undefined;
+	const before = history ? history.next : state.historyBefore;
+	const loadHistory = useCallback(async () => {
+		if (!before || loading.current) return;
+		loading.current = true;
+		try {
+			const page = await window.rally.chat.history({ conversationId: logical, before });
+			if (currentLogical.current !== page.conversationId) return;
+			setOlder((previous) => ({
+				...page,
+				messages: [...page.messages, ...(previous?.conversationId === logical ? previous.messages : [])].slice(
+					0,
+					ARCHIVE_WINDOW,
+				),
+			}));
+		} finally {
+			loading.current = false;
+		}
+	}, [before, logical]);
+	const clearHistory = useCallback(() => setOlder(undefined), []);
+	const messages = history
+		? [...new Map([...history.messages, ...state.messages].map((line) => [line.id, line])).values()].sort(
+				(a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)),
+			)
+		: state.messages;
 
 	// The backend records failures as system lines, so these only guard IPC transport errors.
 	const send = useCallback((text: string, attachments?: string[]) => {
@@ -63,5 +101,15 @@ export function useChat(): ChatController {
 		return window.rally.chat.reset();
 	}, []);
 
-	return { ...state, send, abort, reset, newConversation: window.rally.chat.newConversation };
+	return {
+		...state,
+		messages,
+		moreHistory: !!before,
+		loadHistory,
+		clearHistory: history ? clearHistory : undefined,
+		send,
+		abort,
+		reset,
+		newConversation: window.rally.chat.newConversation,
+	};
 }

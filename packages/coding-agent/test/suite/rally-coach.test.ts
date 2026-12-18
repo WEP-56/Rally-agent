@@ -194,6 +194,7 @@ describe("coach production sessions with offline provider", () => {
     writeFileSync(join(paths.memoryDir, "USER.md"), "PERSISTED_MEMORY\n");
     const oldLine = supervisor.main.state().messages.find(line => line.role === "user")!;
     supervisor.events.append("chat_message", { n: 9000, role: "user", at: now - 25 * 60 * 60000, text: "OUTSIDE_24_HOURS" });
+    supervisor.events.append("chat_message", { n: 9001, role: "user", at: now - 20 * 60000, text: "NOT_ADMITTED_TO_MODEL", delivery: { status: "failed", notStarted: true } });
     await supervisor.main.newConversation();
     harness.setResponses([fauxAssistantMessage("new reply")]);
     await supervisor.main.send("CURRENT_CONVERSATION_ONLY");
@@ -212,6 +213,7 @@ describe("coach production sessions with offline provider", () => {
     expect(inputs[0]).toContain(oldLine.text);
     expect(inputs[0]).toContain("CURRENT_CONVERSATION_ONLY");
     expect(inputs[0]).not.toContain("OUTSIDE_24_HOURS");
+    expect(inputs[0]).not.toContain("NOT_ADMITTED_TO_MODEL");
     expect(inputs[1]).toContain("CURRENT_CONVERSATION_ONLY");
     expect(inputs[1]).not.toContain(oldLine.text);
     expect(inputs[1]).not.toContain("OUTSIDE_24_HOURS");

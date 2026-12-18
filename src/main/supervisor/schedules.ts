@@ -27,9 +27,16 @@ export class ScheduledTasks {
 	constructor(privateEvents: EventLog, privateStore: TaskStore, approval: () => boolean, tick: () => void, now: () => number = Date.now, canRun?: () => boolean) {
 		this.canRun = canRun;
 		this.events = privateEvents; this.store = privateStore; this.approval = approval; this.tick = tick; this.now = now;
-		for (const event of privateEvents.ofKind("schedule_changed")) {
-			if (event.data.deleted) this.records.delete(String(event.data.id));
-			else { const item = event.data.schedule as ScheduledTask; this.records.set(item.id, { ...structuredClone(item), revision: item.revision ?? 1 }); }
+		const latest = new Map<string,number>();
+		for(const row of privateEvents.scanRows({kinds:["schedule_changed"]})) {
+			const id = row.keys.find(key => key.startsWith("schedule:") && key !== "schedule:deleted")?.slice(9);
+			if(!id) continue;
+			if(row.keys.includes("schedule:deleted")) latest.delete(id); else latest.set(id,row.seq);
+		}
+		for (const [id, seq] of latest) {
+			const item = privateEvents.at(seq)?.data.schedule as ScheduledTask | undefined;
+			if (item?.id !== id) throw Error("SCHEDULE_CHECKPOINT_SOURCE_MISSING");
+			this.records.set(id,{...item,revision:item.revision ?? 1});
 		}
 	}
 	private readonly events: EventLog;

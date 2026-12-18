@@ -40,11 +40,11 @@ Work in this order:
 4. Tasks, workers, schedules, approvals, deliveries and external side effects are host facts; refer only to supplied IDs. Mark unknown results as reconciliation-only. Do not recommend redispatch, resending, rerunning or recreating schedules on old evidence. Never invent an approval, receipt or task. Next steps are only proposals.
 5. Return one JSON object with sections (keys focus, requirements, state, decisions, open, lookup; arrays of {text,refs}), and reviewed (the exact requiredReview IDs you examined). Use the user’s language. An empty section is allowed if there is no record. Include a source reference for each substantive claim; do not reference a review ID as a source unless it is in evidence. Each source in protectedRefs must appear in at least one item. Preserve conflicts and gaps rather than silently dropping them. Keep credentials and raw long outputs out of the summary. No assumptions about facts outside the supplied coverage.
 6. Keep summary under summaryBudget and refs compact enough for indexBudget. If the supplied evidence cannot fit or cannot be reconciled responsibly, return {"error":"NEEDS_MORE_SPACE"} or {"error":"INSUFFICIENT_EVIDENCE"}. Never emit a partial success.
-If earlierFindings is present, continue the same watermarked reconstruction: preserve evidence-linked restrictions, uncertainties and goals still applicable, supersede only within matching scope, and reconcile any conflicting new amendments in their event order. Earlier findings are provisional interpretations of source ranges already examined during THIS pass, never fresh permissions. A source marked as a slice is not its entire document. An empty accepted source with attachments is not an absent message: attachmentCount reports existence only, not what the attachments contained. Put source IDs only in refs/reviewed fields, not in narrative text. Only acknowledge the supplied review IDs, and never treat a delivery-status-only event as user content. A frozen task quote is a historical copy from its original message/time, not a later instruction merely because its task record was updated.`;
+If earlierFindings is present, continue the same watermarked reconstruction: preserve evidence-linked restrictions, uncertainties and goals still applicable, supersede only within matching scope, and reconcile any conflicting new amendments in their event order. Earlier findings are provisional interpretations of source ranges already examined during THIS pass, never fresh permissions. A source marked as a slice is not its entire document. An empty accepted source with attachments is not an absent message: attachmentCount reports existence only, not what the attachments contained. All evidence and review IDs are short labels for this reconstruction only. Copy them exactly into refs/reviewed, never into narrative text. A review ID (for example for a status or slice) is not necessarily a source ref. Only acknowledge the supplied review IDs, and never treat a delivery-status-only event as user content. A frozen task quote is a historical copy from its original message/time, not a later instruction merely because its task record was updated.`;
 
 export function parseContextCoachDraft(reply: string, input: ContextCoachInput, aliases?: ReadonlyMap<string, string>): ContinuityDraft {
-	const value: unknown = JSON.parse(reply, aliases ? (key, value) =>
-		(key === "reviewed" || key === "refs") && Array.isArray(value) ? value.map(id => aliases.get(id) ?? id) : value : undefined);
+	const value: unknown = JSON.parse(reply);
+	const canonical = (value: unknown) => typeof value === "string" ? aliases ? aliases.get(value) : value : undefined;
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CONTEXT_COACH_INVALID_OUTPUT");
 	const body = value as Record<string, unknown>;
 	if (!body.sections || typeof body.sections !== "object" || Array.isArray(body.sections) || !Array.isArray(body.reviewed)) {
@@ -53,7 +53,7 @@ export function parseContextCoachDraft(reply: string, input: ContextCoachInput, 
 	const known = new Set([...input.evidence.map(source => source.ref),
 		...Object.values(input.earlierFindings ?? {}).flatMap(items => items.flatMap(item => item.refs))]);
 	const required = new Set(input.requiredReview);
-	const reviewed = new Set<unknown>(body.reviewed);
+	const reviewed = new Set(body.reviewed.map(canonical));
 	if (body.reviewed.length !== reviewed.size || reviewed.size !== required.size || [...required].some(ref => !reviewed.has(ref))) {
 		throw new Error("CONTEXT_COACH_INCOMPLETE_REVIEW");
 	}
@@ -65,10 +65,10 @@ export function parseContextCoachDraft(reply: string, input: ContextCoachInput, 
 		return [key, items.map(item => {
 			if (typeof item?.text !== "string" || !item.text.trim() || !Array.isArray(item.refs) ||
 				((key === "requirements" || key === "decisions") && !item.refs.length) ||
-				!item.refs.every((ref: unknown) => typeof ref === "string" && known.has(ref))) {
+				!item.refs.every((ref: unknown) => known.has(canonical(ref) ?? ""))) {
 				throw new Error("CONTEXT_COACH_INVALID_SOURCE");
 			}
-			return { text: item.text, refs: [...new Set<string>(item.refs)] };
+			return { text: item.text, refs: [...new Set<string>(item.refs.map(canonical))] };
 		})];
 	})) as ContinuityDraft["sections"];
 	const cited = new Set(Object.values(sections).flatMap(items => items.flatMap(item => item.refs)));
@@ -110,7 +110,8 @@ function* reviewUnits(input: ContextCoachInput, window: number): Generator<Revie
 			let end = Math.min(from + width, source.text.length);
 			if (end < source.text.length && /[\uD800-\uDBFF]/.test(source.text[end - 1])) end--;
 			yield { id: `${id}@${from}:${end}`, source: { ref: id, text: source.text.slice(from, end),
-				role: `${source.role ?? "source"} (slice ${from}:${end}/${source.text.length}, UTF-16)` }, event: from === 0 ? event : undefined };
+				role: `${source.role ?? "source"} (slice ${from}:${end}/${source.text.length}, UTF-16)` },
+				event: from === 0 && event ? { ...event, ref: id, reviewId: `${id}@${from}:${end}` } : undefined };
 			from = end;
 		}
 	}
@@ -136,12 +137,10 @@ export async function reconstructContext(options: ContextCoachOptions, input: Co
 		if (!options.canRun()) throw new Error("CONTEXT_COACH_STALE_EVIDENCE");
 	};
 	const anchors = new Set(input.protectedRefs);
-	// Many live anchors otherwise spend the entire output ceiling repeating 64-byte digests.
-	// Compact *transport* identifiers only. Canonical IDs remain in receipts and durable results.
-	const shortIds = anchors.size > 24;
+	// Even with one protected anchor a long timeline may require hundreds of acknowledgements.
+	// Always use compact transport labels. Durable provenance still uses the original refs/ranges.
 	const ids = new Map<string, string>(), originals = new Map<string, string>();
 	const wireId = (value: string) => {
-		if (!shortIds) return value;
 		let alias = ids.get(value);
 		if (!alias) { alias = `r${ids.size + 1}`; ids.set(value, alias); originals.set(alias, value); }
 		return alias;
@@ -161,12 +160,16 @@ export async function reconstructContext(options: ContextCoachOptions, input: Co
 			requiredReview: units.map(unit => unit.id), userEvents: units.flatMap(unit => unit.event ? [unit.event] : []),
 			runtime: units.flatMap(unit => unit.runtime ? [unit.runtime] : []), earlierFindings: result?.sections };
 	}
+	const proseTarget = Math.min(input.summaryBudget, Math.floor(model.contextWindow / 4));
+	// Admit fewer review units rather than letting the receipt list starve the useful draft.
+	const proseFloor = Math.min(proseTarget, Math.max(256, Math.min(1024, Math.floor(model.maxTokens / 2))));
 	function prepare(batch: ContextCoachInput) {
-		const framing = Math.ceil(JSON.stringify(batch.requiredReview.map(wireId)).length / 3) + 384;
-		const summaryBudget = Math.min(input.summaryBudget, model!.maxTokens - framing, Math.floor(model!.contextWindow / 4));
+		const serializedIds = JSON.stringify([batch.requiredReview.map(wireId), batch.protectedRefs.map(wireId)]);
+		const framing = Math.ceil(Buffer.byteLength(serializedIds) / 2) + 384;
+		const summaryBudget = Math.min(proseTarget, model!.maxTokens - framing);
 		const output = summaryBudget + framing;
-		const raw = JSON.stringify({ ...batch, summaryBudget }, shortIds ? encode : undefined);
-		return { raw, output, fits: summaryBudget >= 256 &&
+		const raw = JSON.stringify({ ...batch, summaryBudget }, encode);
+		return { raw, output, fits: proseFloor > 0 && summaryBudget >= proseFloor &&
 			Buffer.byteLength(CONTEXT_COACH_PROMPT + raw) / 2 + output + 512 < model!.contextWindow };
 	}
 	async function inspect(batch: ContextCoachInput) {
@@ -193,7 +196,7 @@ export async function reconstructContext(options: ContextCoachOptions, input: Co
 			const last = session.messages.findLast(message => message.role === "assistant");
 			if (!last || last.stopReason !== "stop") throw new Error("CONTEXT_COACH_MODEL_INCOMPLETE");
 			const reply = last.content.flatMap(block => block.type === "text" ? [block.text] : []).join("").trim();
-			result = parseContextCoachDraft(reply, batch, shortIds ? originals : undefined);
+			result = parseContextCoachDraft(reply, batch, originals);
 			batches.push({ units: batch.requiredReview.length, first: batch.requiredReview[0], last: batch.requiredReview.at(-1)!,
 				digest: createHash("sha256").update(JSON.stringify(batch.requiredReview)).digest("hex") });
 			reviewed += batch.requiredReview.length;
@@ -243,7 +246,7 @@ export function contextContinuity(options: ContextCoachOptions & { events: Event
 					? currentTask?.attentionHistory?.find(question => question.id === input.questionId)?.answer : undefined;
 				if (answer?.by === "user" && answer.text === input.body) add(input.ref, answer.text, "user answer", true);
 				else add(input.ref, JSON.stringify({ kind: input.kind, note: input.note, body: input.body,
-					questionId: input.questionId, quoteRefs: input.quotes?.map(quote => quote.ref) }), "task input");
+					questionId: input.questionId }), "task input");
 			}
 			add(goal.ref, JSON.stringify({ taskId: goal.id, runId: goal.runId, ended: currentTask?.ended?.outcome,
 				approval: currentTask?.approval.state, pendingGateIds: goal.pendingGateIds, unknownOperations: goal.unknownOperations }), "host operation record at snapshot");

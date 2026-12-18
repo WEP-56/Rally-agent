@@ -45,8 +45,7 @@ export class Relay {
 	private readonly store: Pick<TaskStore, "get">;
 	private readonly pending = new Map<string, RelayRecord>();
 	private readonly deliveryFailures = new Map<string, number>();
-	private readonly sources = new Map<string, string>();
-	private readonly submitted = new Map<string, RelayMode>();
+		private readonly submitted = new Map<string, RelayMode>();
 	private readonly deliveredGates = new Set<string>();
 	private readonly deliveredQuestions = new Set<string>();
 	private timer: NodeJS.Timeout | null = null;
@@ -59,21 +58,20 @@ export class Relay {
 
 	constructor(main: RelayTransport, events: EventLog, store: Pick<TaskStore, "get">) {
 		this.main = main; this.events = events; this.store = store;
-		// Legacy logs lack payloads and receipts. Begin reliable source recovery at this version's boundary.
-		this.cursor = events.ofKind("relay_started")[0]?.seq ?? events.append("relay_started", { version: 1 }).seq;
-		for (const event of events.all()) {
-			if (typeof event.data.relayId === "string") this.nextId = Math.max(this.nextId, Number(event.data.relayId.slice(2)) + 1 || 1);
-			if ((event.kind === "relay_enqueued" || event.kind === "notice_enqueued") && isRecord(event.data.item)) {
-				const item = event.data.item;
-				this.pending.set(item.id, item);
-				for (const source of item.sources) this.sources.set(source, item.id);
-			} else if (event.kind === "relay_failed" && Array.isArray(event.data.relayIds)) {
-				for (const id of new Set(event.data.relayIds)) {
-					if (typeof id === "string" && this.pending.has(id)) this.recordDeliveryFailure(id, event.data.userTurnOnly === true);
-				}
-			} else if (event.kind === "relay_delivered" || event.kind === "relay_discarded") {
-				const id = String(event.data.relayId);
-				this.pending.delete(id); this.deliveryFailures.delete(id);
+		const checkpoint = events.latest("relay_checkpoint");
+		const through = checkpoint?.data.through;
+		if (typeof through === "number" && Number.isSafeInteger(through) && through >= 0 && through < checkpoint!.seq &&
+			checkpoint!.data.prefixHash === events.prefixHash(through)) this.cursor = through;
+		else {
+			let start: number | undefined;
+			for (const event of events.scan({ kinds: ["relay_started"] })) { start = event.seq; break; }
+			this.cursor = start ?? events.append("relay_started", { version: 1 }).seq;
+		}
+		this.nextId = events.lastRelayId() + 1;
+		for (const id of events.relayPendingIds()) {
+			for (const event of events.scan({key:"relay:" + id,kinds:["relay_enqueued","notice_enqueued","relay_failed"]})) {
+				if (isRecord(event.data.item)) this.pending.set(id,event.data.item);
+				else if(event.kind === "relay_failed" && this.pending.has(id)) this.recordDeliveryFailure(id,event.data.userTurnOnly === true);
 			}
 		}
 	}
@@ -104,12 +102,13 @@ export class Relay {
 	private capturePendingSources(): void {
 		const interrupted: Task[] = [];
 		const interruptedSources: string[] = [];
-		let nextCursor = this.cursor;
-		for (const event of [...this.events.all()]) {
-			if (event.seq <= this.cursor) continue;
+		const nextCursor = this.events.lastSeq();
+		let traversed = false;
+		for (const event of this.events.scan({ key:"relay:source-candidate", afterSeq: this.cursor, toSeq: nextCursor })) {
+			traversed = true;
 			const source = `event:${event.seq}`;
 			const task = event.data.task as Task | undefined;
-			if (task?.id && this.store.get(task.id) && !this.sources.has(source)) {
+			if (task?.id && this.store.get(task.id) && !this.sourceId(source)) {
 				if (event.kind === "task_report") {
 					if (event.data.attentionOpened && task.attention) this.enqueue({ kind: "worker_question", task, attention: task.attention }, [source]);
 					else if (!event.data.attentionId && ["ready", "blocked", "failed", "dropped"].includes(String(event.data.state)))
@@ -132,14 +131,14 @@ export class Relay {
 					if (gate?.decision?.actor === "user") this.notice(`用户${gate.decision.value === "allow" ? "允许" : "拒绝"}了 ${gate.id}（${task.id}）。`, source);
 				}
 			}
-			nextCursor = event.seq;
 		}
 		if (interrupted.length) this.enqueue({ kind: "interrupted", tasks: interrupted }, interruptedSources);
+		if (traversed) this.events.append("relay_checkpoint", { through:nextCursor, prefixHash:this.events.prefixHash(nextCursor) });
 		this.cursor = nextCursor;
 	}
 
 	enqueue(input: RelayInput, sources: string[] = []): string {
-		const existing = sources.map((source) => this.sources.get(source)).find(Boolean);
+		const existing = sources.map((source) => this.sourceId(source)).find(Boolean);
 		if (existing) return existing;
 		const id = `R-${this.nextId++}`;
 		const systemLine = input.kind === "worker_question" ? `${input.task.id} 提问：${input.attention.question}`
@@ -157,7 +156,7 @@ export class Relay {
 	}
 
 	notice(text: string, source?: string): void {
-		if (source && this.sources.has(source)) return;
+		if (source && this.sourceId(source)) return;
 		const id = `R-${this.nextId++}`;
 		this.persist({ id, kind: "notice", sources: source ? [source] : [], text: `<rally-notice relayId="${id}">${text}</rally-notice>` });
 		this.available();
@@ -225,12 +224,16 @@ export class Relay {
 		this.timer = null;
 	}
 
+	private sourceId(source:string): string | undefined {
+		for(const event of this.events.scan({key:"relay-source:" + source,kinds:["relay_enqueued","notice_enqueued"],reverse:true}))
+			if(isRecord(event.data.item)) return event.data.item.id;
+	}
+
 	private persist(item: RelayRecord): void {
 		item.text = boundedRelay(item.text, join(dirname(this.events.activeFile()), "relay-details"));
 		if (item.systemLine) item.systemLine = clipText(item.systemLine, 2000);
 		this.events.append(item.kind === "notice" ? "notice_enqueued" : "relay_enqueued", { relayId: item.id, kind: item.kind, item });
 		this.pending.set(item.id, item);
-		for (const source of item.sources) this.sources.set(source, item.id);
 	}
 
 	private schedule(delay: number): void {

@@ -1,4 +1,5 @@
 import { IpcChannel as C, IpcEvent, type ChatEvent, type ChatState, type TaskEvent } from "./ipc.ts";
+import { CHAT_HOT_LIMIT, chatHotWindow } from "./chat-paging.ts";
 import { questionViews, taskBoardSummary, taskSummary, type TaskBoard } from "./task.ts";
 
 export interface CloudEvents {
@@ -21,11 +22,17 @@ export function applyChat(state: ChatState, event: ChatEvent): ChatState {
 	if (event.type === "header") return { ...state, header: event.header };
 	const message = event.message;
 	const found = state.messages.some((line) => line.id === message.id);
+	const messages = found
+		? state.messages.map((line) => (line.id === message.id ? message : line))
+		: [...state.messages, message];
+	const cutoff = Math.max(0, messages.length - CHAT_HOT_LIMIT);
+	if (!cutoff) return { ...state, messages };
+	const bounded = chatHotWindow(messages);
+	const evicted = messages.length > bounded.length;
 	return {
 		...state,
-		messages: found
-			? state.messages.map((line) => (line.id === message.id ? message : line))
-			: [...state.messages, message],
+		messages: bounded,
+		historyBefore: evicted ? Number(bounded.at(-CHAT_HOT_LIMIT)!.id.slice(1)) : state.historyBefore,
 	};
 }
 
@@ -111,7 +118,15 @@ export class CloudMirror {
 		if (record.length > limit) {
 			// A large domain must not evict the chat preview too. Partial state cannot resume a cursor.
 			states = {};
-			for (const key of [C.identityState, C.chatState, C.workspaceState, C.servicesState, C.memoryState, C.modelsState, C.tasksState]) {
+			for (const key of [
+				C.identityState,
+				C.chatState,
+				C.workspaceState,
+				C.servicesState,
+				C.memoryState,
+				C.modelsState,
+				C.tasksState,
+			]) {
 				if (!Object.hasOwn(this.states, key)) continue;
 				states[key] = this.states[key];
 				const candidate = JSON.stringify({ version: 2, scope: this.scope, epoch: "", seq: 0, states });

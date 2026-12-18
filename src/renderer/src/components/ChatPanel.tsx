@@ -105,6 +105,8 @@ function TaskCard({ task }: { task: Task }) {
 
 export function ChatPanel({
 	onShowHistory,
+	onLoadOlder,
+	onClearOlder,
 	historyBefore,
 	header,
 	conversationId,
@@ -124,6 +126,8 @@ export function ChatPanel({
 	inject,
 }: {
 	onShowHistory?: () => void;
+	onLoadOlder?: () => Promise<void>;
+	onClearOlder?: () => void;
 	historyBefore?: number;
 	header: ChatHeaderState;
 	conversationId?: string;
@@ -150,6 +154,7 @@ export function ChatPanel({
 	const fileInput = useRef<HTMLInputElement>(null);
 	const [sendPending, setSendPending] = useState(false);
   const [resumePending, setResumePending] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
 	const scroller = useRef<HTMLDivElement>(null);
   const chatBody = useRef<HTMLDivElement>(null);
   const chatHeader = useRef<HTMLDivElement>(null);
@@ -164,6 +169,15 @@ export function ChatPanel({
     return () => observer.disconnect();
   }, []);
 	const followTail = useRef(true);
+	const archiveAnchor = useRef<{id:string;top:number} | undefined>(undefined);
+	useLayoutEffect(() => {
+		const anchor = archiveAnchor.current;
+		const scroll = scroller.current;
+		if (!anchor || !scroll) return;
+		archiveAnchor.current = undefined;
+		const line = [...scroll.querySelectorAll<HTMLElement>("[data-chat-line]")].find(node => node.dataset.chatLine === anchor.id);
+		if (line) scroll.scrollTop += line.getBoundingClientRect().top - anchor.top;
+	}, [messages]);
 	const focusedNotice = useRef<number | undefined>(undefined);
 	const ta = useRef<HTMLTextAreaElement>(null);
 	const visibleMessages = messages.filter((message) => message.attachments?.length || message.text.trim() || message.blocks?.some(block => block.type === "text" && block.text.trim()) || message.taskRef);
@@ -319,6 +333,26 @@ export function ChatPanel({
         followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
       }} className="chat-scroll no-scrollbar relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
         <div className="chat-message-content mx-auto flex min-w-0 max-w-[760px] flex-col gap-4 px-4 pb-6">
+          {(onLoadOlder || onClearOlder) && <div className="flex items-center justify-center gap-2" data-history-controls>
+            {onLoadOlder && <ActionButton
+              disabled={historyLoading}
+              className="rounded-full px-3 py-1 text-xs text-muted hover:text-fg"
+              onClick={() => {
+                const node = scroller.current?.querySelector<HTMLElement>("[data-chat-line]");
+                if (node?.dataset.chatLine) archiveAnchor.current = {id:node.dataset.chatLine,top:node.getBoundingClientRect().top};
+                followTail.current = false;
+                setHistoryLoading(true);
+                action(onLoadOlder().catch(error => { archiveAnchor.current = undefined; throw error; })
+                  .finally(() => setHistoryLoading(false)));
+              }}>
+              {historyLoading ? "读取中…" : "加载更早消息"}
+            </ActionButton>}
+            {onClearOlder && <ActionButton
+              className="rounded-full px-3 py-1 text-xs text-muted hover:text-fg"
+              onClick={() => { archiveAnchor.current = undefined; followTail.current = true; onClearOlder(); }}>
+              回到最新
+            </ActionButton>}
+          </div>}
           {visibleMessages.length === 0 && (
             <motion.div className="chat-welcome  flex flex-col items-center pt-[14vh] text-center" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
               <AgentAvatar size={52} />
@@ -338,17 +372,17 @@ export function ChatPanel({
             m.role === "credential" ? <CredentialCard key={m.id} request={m.request} changed={credentials.setState} /> :
             m.role === "gate" ? <GateCard key={m.id} taskId={m.taskId} gate={m.gate} openTask={() => openTask(m.taskId)} decide={(value) => window.rally.gates.decide(m.gate.id, value)} /> :
             m.role === "question" ? <QuestionCard key={m.id} {...m.record} answer={(option) => window.rally.tasks.answerOption(m.record.taskId, m.record.question.id, option)} /> : m.role === "system" ? (
-              <motion.div key={m.id} className=" whitespace-pre-wrap break-words text-center text-[12px] leading-relaxed text-faint" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
+              <motion.div key={m.id} data-chat-line={m.id} className=" whitespace-pre-wrap break-words text-center text-[12px] leading-relaxed text-faint" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
                 {m.text}
                 <AttachmentCards items={m.attachments} />
               </motion.div>
             ) : m.role === "user" ? (
-              <motion.div key={m.id} className="" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
+              <motion.div key={m.id} data-chat-line={m.id} className="" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
                 <UserBubble text={m.text} source={m.source} attachments={m.attachments} tasks={tasks} />
                 <DeliveryStatus id={m.id} delivery={m.delivery} act={action} />
               </motion.div>
             ) : (
-              <motion.div key={m.id} className="relative min-w-0 max-w-[88%] self-start rounded-[22px] rounded-tl-md bg-md-surface-low p-4 text-sm leading-relaxed shadow-soft" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
+              <motion.div key={m.id} data-chat-line={m.id} className="relative min-w-0 max-w-[88%] self-start rounded-[22px] rounded-tl-md bg-md-surface-low p-4 text-sm leading-relaxed shadow-soft" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
                 <AttachmentCards items={m.attachments} />
                 {m.blocks?.length ? m.blocks.filter(block => block.type === "text").map((block, index) => block.type === "text" ? <RichText key={index} text={block.text} /> : null) : m.text.trim() && <RichText text={m.text} className="text-fg" />}
                 {m.taskRef && tasks.find((t) => t.id === m.taskRef) && <TaskCard task={tasks.find((t) => t.id === m.taskRef)!} />}

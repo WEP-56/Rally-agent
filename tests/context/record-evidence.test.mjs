@@ -94,3 +94,45 @@ test("real record_read pages exact authorized source across EventLog segment rot
 		assert.equal((await read({ref:toolPage.ref})).status, "missing");
 	} finally { rmSync(home,{recursive:true,force:true}); }
 });
+
+test("archived exact readback preserves active revisions, visibility changes and original ordering without full log reads", () => {
+	const home = mkdtempSync(join(tmpdir(), "rally-archive-evidence-"));
+	const file = join(home, "events-0001.jsonl");
+	try {
+		const events = new EventLog(file, 1800);
+		const store = new TaskStore(events, home, () => {});
+		events.append("chat_message", { n: 1, role: "user", text: "早期约束：只做草稿", delivery: {status: "done"} });
+		const source = chatEvidence(events, "#1", false).ref;
+		const task = store.create({ title: "Long-lived task", cwd: home, mode: "readonly", scope: [], dependsOn: [], autoApprove: false,
+			quotes: [{kind: "user", messageId: "#1", text: "早期约束：只做草稿", at: 2}] }).task;
+		events.append("chat_message", { n: 2, role: "user", text: "不可重放旧副作用", delivery: {status: "done"} });
+		const watermark = events.lastSeq();
+		events.append("chat_message", { n: 3, role: "user", text: "将撤回的旧文", delivery: {status: "done"} });
+		const withdrawn = chatEvidence(events, "#3", false).ref;
+		events.append("chat_message", { n: 4, role: "user", text: "修改：不发送任何内容", delivery: {status: "done"} });
+		for (let i = 0; i < 15; i++) events.append("capacity", { unrelated: "x".repeat(1200) });
+		events.append("chat_message", { n: 3, role: "user", text: "将撤回的旧文", delivery: {status: "cancelled"} });
+		events.append("chat_message", { n: 2, role: "user", text: "不可重放旧副作用", delivery: {status: "done"} });
+		events.close();
+		const reopened = new EventLog(file, 1800);
+		const tasks = new TaskStore(reopened, home, () => {});
+		reopened.all = () => { throw new Error("readback must not materialize archived history"); };
+		const result = collectEvidence(reopened, tasks.list(), watermark, task => tasks.operations.unresolved(task));
+		assert.equal(result.activeGoals[0].id, task.id);
+		assert.deepEqual(result.activeRevisions.userEvents.map(record => record.id), ["#1"]);
+		assert.deepEqual(result.userEvents.map(record => [record.id, record.text]),
+			[["#2", "不可重放旧副作用"], ["#3", ""], ["#4", "修改：不发送任何内容"]]);
+		assert.equal(result.latestAdmitted?.id, "#4");
+		const tool = createRecordReadTool(reopened, tasks);
+		return Promise.all([
+			tool.execute("source", {ref: source}).then(({details}) => assert.equal(details.text, "早期约束：只做草稿")),
+			tool.execute("withdrawn", {ref: withdrawn}).then(({details}) => assert.equal(details.status, "missing")),
+		]).finally(() => {
+			reopened.close();
+			rmSync(home, { recursive: true, force: true });
+		});
+	} catch (error) {
+		rmSync(home, { recursive: true, force: true });
+		throw error;
+	}
+});

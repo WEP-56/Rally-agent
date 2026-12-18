@@ -118,8 +118,20 @@ export function captureToolEvidence(events: EventLog, result: unknown): ToolCall
 	}
 }
 
+/** IDs are stable across rotations; exact lookups do not hydrate whole conversation history. */
+function chatById(events: EventLog, messageId: string, reverse = true, afterSeq = 0) {
+	return firstMatching(
+		events.scan({ kinds: ["chat_message"], key: `chat:${messageId.slice(1)}`, reverse, afterSeq }),
+		event => chat(event)?.id === messageId,
+	);
+}
+
+function firstMatching<T>(items: Iterable<T>, predicate: (item: T) => boolean): T | undefined {
+	for (const item of items) if (predicate(item)) return item;
+}
+
 export function chatEvidence(events: EventLog, messageId: string, tools: boolean) {
-	const event = events.all().findLast((event) => event.kind === "chat_message" && `#${event.data.n}` === messageId);
+	const event = chatById(events, messageId);
 	const source = event && chat(event);
 	if (!event || !source || !modelVisible(source.status)) return {};
 	const calls = tools && Array.isArray(event.data.toolCalls) ? (event.data.toolCalls as ToolCall[]).slice(-20) : [];
@@ -181,87 +193,70 @@ export function collectEvidence(
 	afterSeq: number,
 	unresolved?: (task: Task) => readonly WorkerOperation[],
 ): EvidenceCohort {
-	const all = events.all();
-	const asOfSeq = all.at(-1)?.seq ?? 0;
-	const reset = all.findLast((event) => event.kind === "chat_reset")?.seq ?? 0;
+	const asOfSeq = events.lastSeq();
+	const reset = events.latest("chat_reset")?.seq ?? 0;
 	if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > asOfSeq) throw Error("Invalid evidence watermark");
 	const floor = Math.max(afterSeq, reset);
 	const gaps = events.warnings.length ? ["Event log reports damaged or missing source records."] : [];
-	const latestUser = new Map<
-		string,
-		{ firstSeq: number; event: LoggedEvent; source: NonNullable<ReturnType<typeof chat>> }
-	>();
-	const hiddenChatIds = new Set<string>();
-	const taskEvents = new Map<string, { event: LoggedEvent; task: Task; firstSeq: number }>();
-	const ops = new Map<string, Map<string, WorkerOperation>>();
-	for (const event of all) {
-		const source = chat(event);
-		if (source?.role === "user") {
-			if (modelVisible(source.status)) hiddenChatIds.delete(source.id);
-			else hiddenChatIds.add(source.id);
-		}
-		if (event.seq > reset) {
-			if (source?.role === "user") {
-				const firstSeq = latestUser.get(source.id)?.firstSeq ?? event.seq;
-				latestUser.set(source.id, { firstSeq, event, source });
-			}
-		}
-		const task = originalTask(event);
-		if (task) taskEvents.set(task.id, { event, task, firstSeq: taskEvents.get(task.id)?.firstSeq ?? event.seq });
-		if (
-			!unresolved &&
-			event.kind === "worker_operation" &&
-			typeof event.data.taskId === "string" &&
-			event.data.op &&
-			typeof event.data.op === "object"
-		) {
-			const op = event.data.op as WorkerOperation;
-			const byTask = ops.get(event.data.taskId) ?? new Map();
-			byTask.set(`${op.runId}:${op.id}`, op);
-			ops.set(event.data.taskId, byTask);
-		}
+	const starts = new Map<string, number>();
+	function firstSeq(id: string, fallback: number) {
+		const cached = starts.get(id);
+		if (cached !== undefined) return cached;
+		const found = chatById(events, id, false, reset)?.seq ?? fallback;
+		starts.set(id, found);
+		return found;
 	}
-	const allUserEvents = Array.from(latestUser.values())
-		.sort((a, b) => a.firstSeq - b.firstSeq)
-		.map(({ event, source, firstSeq }) => ({
+	function userEvidence(event: LoggedEvent, source: NonNullable<ReturnType<typeof chat>>): EvidenceUserEvent {
+		const admitted = modelVisible(source.status);
+		return {
 			seq: event.seq,
-			firstSeq,
+			firstSeq: firstSeq(source.id, event.seq),
 			id: source.id,
 			status: source.status,
-			text: modelVisible(source.status) ? source.text : "",
-			...(modelVisible(source.status) ? {
-				ref: pointer("chat", event.seq, 0, source),
-				...(source.attachments.length ? { attachmentCount: source.attachments.length } : {}),
-			} : {}),
-		}));
-	const userEvents = allUserEvents.filter((event) => event.seq > floor);
-	let activeFromSeq: number | null = null;
+			text: admitted ? source.text : "",
+			...(admitted ? { ref: pointer("chat", event.seq, 0, source),
+				...(source.attachments.length ? { attachmentCount: source.attachments.length } : {}) } : {}),
+		};
+	}
+	function operationFacts(task: Task) {
+		if (unresolved) return unresolved(task);
+		const seen = new Map<string, WorkerOperation>();
+		for (const event of events.scan({ kinds: ["worker_operation"], key: "task:" + task.id })) {
+			const op = event.data.op as WorkerOperation | undefined;
+			if (op && event.data.taskId === task.id) seen.set(`${op.runId}:${op.id}`, op);
+		}
+		return [...seen.values()].filter(op => op.state === "unknown");
+	}
+	const activeRange: { first: number | null } = { first: null };
 	const activeGoals = tasks.flatMap((task) => {
-		const unknownOperations = (
-			unresolved?.(task) ?? Array.from(ops.get(task.id)?.values() ?? []).filter((op) => op.state === "unknown")
-		)
+		const unknownOperations = operationFacts(task)
 			.filter((op) => op.signature)
 			.map(({ id, tool, runId }) => ({ id, tool, runId }));
 		if ((task.ended || task.archivedAt) && !unknownOperations.length) return [];
-		const version = taskEvents.get(task.id);
-		const frozen = version && { event: version.event, source: taskSource(version.task) };
+		const own = (reverse: boolean) => firstMatching(events.scan({ key: "task:" + task.id, reverse }), event =>
+			originalTask(event)?.id === task.id);
+		const latest = own(true);
+		const frozen = latest && { event: latest, source: taskSource(originalTask(latest)!) };
 		const current = taskSource(task);
-		const linkedSeqs = [...current.quotes, ...current.inputs.flatMap((input) => input.quotes ?? [])].flatMap(
-			(quote) => {
-				const candidate = latestUser.get(quote.messageId);
-				return candidate && candidate.source.text === quote.text ? [candidate.firstSeq] : [];
-			},
-		);
-		const goalStart = Math.max(
-			reset + 1,
-			linkedSeqs.reduce((earliest, seq) => Math.min(earliest, seq), version?.firstSeq ?? reset + 1),
-		);
-		activeFromSeq = activeFromSeq === null ? goalStart : Math.min(activeFromSeq, goalStart);
+		const linked = new Map<string, LoggedEvent | undefined>();
+		for (const { messageId } of [...current.quotes, ...current.inputs.flatMap(input => input.quotes ?? [])]) {
+			if (!linked.has(messageId)) linked.set(messageId, chatById(events, messageId));
+		}
+		let goalStart = Math.max(reset + 1, own(false)?.seq ?? reset + 1);
+		for (const quote of [...current.quotes, ...current.inputs.flatMap(input => input.quotes ?? [])]) {
+			const candidate = linked.get(quote.messageId);
+			if (candidate && candidate.seq > reset && chat(candidate)?.text === quote.text)
+				goalStart = Math.min(goalStart, firstSeq(quote.messageId, candidate.seq));
+		}
+		activeRange.first = activeRange.first === null ? goalStart : Math.min(activeRange.first, goalStart);
 		const ref = frozen ? pointer("task", frozen.event.seq, 0, frozen.source) : undefined;
 		if (!ref) gaps.push(`No durable task source: ${task.id}`);
 		const evidenceRef = taskEvidenceRefs(frozen);
 		// Legacy task records may contain a frozen copy of a now-hidden inbox message.
-		const visibleQuote = (quote: Task["quotes"][number]) => !hiddenChatIds.has(quote.messageId);
+		const visibleQuote = (quote: Task["quotes"][number]) => {
+			const row = linked.get(quote.messageId);
+			return !row || modelVisible(chat(row)?.status);
+		};
 		const visibleInputs = current.inputs.filter(input => input.quotes?.every(visibleQuote) !== false);
 		const visibleQuotes = current.quotes.filter(visibleQuote);
 		if (visibleQuotes.length !== current.quotes.length || visibleInputs.length !== current.inputs.length)
@@ -293,17 +288,36 @@ export function collectEvidence(
 			},
 		];
 	});
-	const firstActive = activeFromSeq;
+	const firstActive = activeRange.first;
+	// The delta and an active goal's original revision range are intentional reads,
+	// but nothing requires opening the rest of the archival payloads.
+	const from = Math.max(reset, firstActive === null ? floor : Math.min(floor, firstActive - 1));
+	const rows = new Map<string, EvidenceUserEvent>();
+	for (const event of events.scan({ kinds: ["chat_message"], key: "chat:role:user", afterSeq: from, toSeq: asOfSeq, reverse: true })) {
+		const source = chat(event);
+		if (source?.role === "user" && !rows.has(source.id)) rows.set(source.id, userEvidence(event, source));
+	}
+	const userEvents = [...rows.values()].filter(row => row.seq > floor).sort((a, b) => a.firstSeq - b.firstSeq);
+	let latestAdmitted: EvidenceUserEvent | undefined;
+	// Prefer the latest *original* chat message, not a late status update to an older message.
+	for (const event of events.scan({ kinds: ["chat_message"], key: "chat:role:user", afterSeq: reset, toSeq: asOfSeq, reverse: true })) {
+		const source = chat(event);
+		if (source?.role !== "user" || firstSeq(source.id, event.seq) !== event.seq) continue;
+		const cached = rows.get(source.id);
+		const latest = cached ? undefined : chatById(events, source.id, true, reset);
+		const admitted = cached ?? (latest && userEvidence(latest, chat(latest)!));
+		if (admitted?.ref) { latestAdmitted = admitted; break; }
+	}
 	const activeRevisions = {
 		fromSeq: firstActive,
 		userEvents:
 			firstActive === null
 				? []
-				: allUserEvents.filter((event) => event.firstSeq >= firstActive && event.seq <= floor),
+				: [...rows.values()].filter(event => event.firstSeq >= firstActive && event.seq <= floor).sort((a, b) => a.firstSeq - b.firstSeq),
 		coverage:
 			"Additional current-conversation user records from the earliest active goal's linked quote or durable task creation; not automatically linked to that goal. Earlier unlinked amendments before a chat reset are not covered.",
 	};
-	return { asOfSeq, afterSeq: floor, userEvents, latestAdmitted: allUserEvents.findLast(event => !!event.ref), activeRevisions, activeGoals, gaps };
+	return { asOfSeq, afterSeq: floor, userEvents, latestAdmitted, activeRevisions, activeGoals, gaps };
 }
 
 /** A small supplementary sample, never a replacement for the complete user cohort above. */
@@ -311,11 +325,9 @@ export function collectSupportingEvidence(events: EventLog, store: TaskStore, af
 	const records: { seq: number; kind: "assistant" | "tool"; ref: string; text: string; preview: boolean }[] = [];
 	const seen = new Set<string>();
 	let omitted = 0;
-	const all = events.all();
-	for (let i = all.length - 1; i >= 0; i--) {
-		const event = all[i];
-		if (event.seq > asOfSeq) continue;
-		if (event.seq <= afterSeq) break;
+	let visited = 0;
+	for (const event of events.scan({ kinds: ["chat_message", "tool_activity"], afterSeq, toSeq: asOfSeq, reverse: true })) {
+		if (++visited > 256) break;
 		const source = chat(event);
 		if (source?.role === "assistant" && source.text && !seen.has(source.id)) {
 			seen.add(source.id);
@@ -356,7 +368,7 @@ export function collectSupportingEvidence(events: EventLog, store: TaskStore, af
 		records: records.reverse(),
 		omitted,
 		coverage:
-			"Consumes up to 24 recent assistant/tool records since the checkpoint. Not complete historical coverage; use record_read for full retained text.",
+			"Samples up to 24 recent assistant/tool records within the last 256 chat/tool events since the checkpoint. Older records may not be counted; use record_read for full retained text.",
 	};
 }
 
@@ -374,14 +386,10 @@ export function readRecord(events: EventLog, store: TaskStore, input: Static<typ
 	let ref = input.ref;
 	if (!ref && input.taskId && input.toolCallId && !input.cursor) {
 		if (!store.get(input.taskId)) return { status: "missing" as const };
-		const event = events
-			.all()
-			.findLast(
-				(event) =>
-					event.kind === "tool_activity" &&
-					event.data.taskId === input.taskId &&
-					(event.data.call as ToolCall | undefined)?.id === input.toolCallId,
-			);
+		const event = firstMatching(
+			events.scan({ kinds: ["tool_activity"], key: `tool:${input.toolCallId}`, reverse: true }),
+			event => event.data.taskId === input.taskId && (event.data.call as ToolCall | undefined)?.id === input.toolCallId,
+		);
 		if (event) ref = pointer("tool", event.seq, 0, toolSource(event.data.call as ToolCall, input.taskId));
 		else return { status: "missing" as const };
 	} else if (!ref || input.taskId || input.toolCallId) throw Error("Use {ref,cursor?} or {taskId,toolCallId} only");
@@ -390,17 +398,14 @@ export function readRecord(events: EventLog, store: TaskStore, input: Static<typ
 	const kind = match[1] as Kind;
 	const seq = Number(match[2]),
 		index = Number(match[3]);
-	// The event array isn't a seq-indexed array after recovery of a damaged segment.
-	const event = events.all().find((event) => event.seq === seq);
+	const event = events.at(seq);
 	if (!event) return { status: "missing" as const };
 	let source: object;
 	let text: string;
 	let status: "ok" | "partial" = "ok";
 	if (kind === "chat") {
 		const original = chat(event);
-		const latest =
-			original &&
-			events.all().findLast((event) => event.kind === "chat_message" && `#${event.data.n}` === original.id);
+		const latest = original && chatById(events, original.id);
 		if (!original || index !== 0 || !modelVisible(original.status) || (latest && !modelVisible(chat(latest)?.status)))
 			return { status: "missing" as const };
 		source = original;
@@ -414,13 +419,9 @@ export function readRecord(events: EventLog, store: TaskStore, input: Static<typ
 			...("inputs" in selected ? selected.inputs.flatMap(input => input.quotes ?? []) : []),
 		];
 		const pendingIds = new Set(quotes.map(quote => quote.messageId));
-		if (pendingIds.size) {
-			const all = events.all();
-			for (let i = all.length - 1; i >= 0 && pendingIds.size; i--) {
-				const row = all[i];
-				if (row.kind !== "chat_message" || row.data.role !== "user" || !pendingIds.delete(`#${row.data.n}`)) continue;
-				if (!modelVisible(chat(row)?.status)) return { status: "missing" as const };
-			}
+		for (const id of pendingIds) {
+			const row = chatById(events, id);
+			if (row && !modelVisible(chat(row)?.status)) return { status: "missing" as const };
 		}
 		source = selected;
 		text = "messageId" in selected ? selected.text : JSON.stringify(source);

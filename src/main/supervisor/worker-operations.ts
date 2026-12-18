@@ -66,12 +66,16 @@ export class WorkerOperations {
 		if (job) return job;
 		// Only positive correlated evidence, never infer a successful deletion from a missing file.
 		if (task.gates?.some(g => g.runId === op.runId && g.toolCallId === op.id && g.tool === op.tool && g.decision?.value === "deny")) return "failed";
-		if (op.tool === "qqmail_send" && this.events.ofKind("audit_appended").some(({data: d}) =>
-			d.taskId === task.id && d.runId === op.runId && d.toolCallId === op.id && d.action === op.tool && d.result === "submitted")) return "succeeded";
-		if ((op.tool === "write" || op.tool === "edit") && this.events.ofKind("access_recorded").some(({data: d}) => {
-			const a = d.access as {runId?: string; toolCallId?: string; kind?: string; tool?: string};
-			return d.taskId === task.id && a.runId === op.runId && a.toolCallId === op.runId + ":" + op.id && a.tool === op.tool && a.kind === "fs_write";
-		})) return "succeeded";
+		if (op.tool === "qqmail_send") {
+			for (const { data } of this.events.scan({key: "op-proof:" + task.id + ":" + op.runId + ":" + op.id, kinds: ["audit_appended"], reverse: true}))
+				if (data.taskId === task.id && data.runId === op.runId && data.toolCallId === op.id && data.action === op.tool && data.result === "submitted") return "succeeded";
+		}
+		if (op.tool === "write" || op.tool === "edit") {
+			for (const { data } of this.events.scan({key: "op-proof:" + task.id + ":" + op.runId + ":" + op.id, kinds: ["access_recorded"], reverse: true})) {
+				const a = data.access as {runId?: string; toolCallId?: string; kind?: string; tool?: string};
+				if (data.taskId === task.id && a?.runId === op.runId && a.toolCallId === op.runId + ":" + op.id && a.tool === op.tool && a.kind === "fs_write") return "succeeded";
+			}
+		}
 		return undefined;
 	}
 	/** Called only with no old execution running (startup, or after abort has settled). */

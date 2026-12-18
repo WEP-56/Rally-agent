@@ -156,6 +156,7 @@ export const IpcChannel = {
 	desktopUpdate: "desktop:update",
 	desktopSetOpenAtLogin: "desktop:setOpenAtLogin",
 	chatState: "chat:state",
+	chatHistory: "chat:history",
 	chatSend: "chat:send",
 	chatAbort: "chat:abort",
 	chatInbox: "chat:inbox",
@@ -277,6 +278,8 @@ export interface InactivityState {
 
 /** Snapshot of the main conversation; sent on subscribe and after resets. */
 export interface ChatState {
+	/** Exclusive cursor for lazily loading earlier messages from this logical conversation. */
+	historyBefore?: number;
 	inboxPaused?: boolean;
 	inactivity?: InactivityState;
 	messages: ChatLine[];
@@ -301,8 +304,11 @@ export type ChatEvent =
 	| { type: "header"; header: ChatHeaderState };
 
 /** Main-conversation API. Only the main agent talks to the user (docs 01 section 4.6). */
+export interface ChatPage { conversationId: string; messages: ChatLine[]; next?: number }
+
 export interface ChatApi {
 	getState(): Promise<ChatState>;
+	history(input: { conversationId: string; before: number }): Promise<ChatPage>;
 	send(text: string, attachments?: string[]): Promise<void>;
 	abort(): Promise<void>;
 	inbox(input: InboxAction): Promise<void>;
@@ -318,7 +324,7 @@ export type TaskEvent = { type: "snapshot"; board: TaskBoard } | { type: "task";
 /** Task board and explicit user actions, including selected and typed question answers. */
 export interface TasksApi {
 	getState(): Promise<TaskBoard>;
-	getDetail(taskId: string): Promise<TaskView>;
+	getDetail(taskId: string, beforeMessageSeq?: number): Promise<TaskView>;
 	/** The user's explicit click on a dispatch card; no quote needed (docs 01 §4.1). */
 	approve(taskId: string): Promise<TaskBoard>;
 	cancel(taskId: string): Promise<TaskBoard>;

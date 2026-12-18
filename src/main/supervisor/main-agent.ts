@@ -9,7 +9,8 @@ import {
 	SessionManager,
 	type ToolDefinition,
 } from "@rally/coding-agent";
-import type { ChatActivity, ChatHeaderState, ChatDelivery, ChatEvent, ChatLine, ChatRole, ChatState, RallyPaths } from "../../shared/ipc.ts";
+import type { ChatActivity, ChatHeaderState, ChatDelivery, ChatEvent, ChatLine, ChatPage, ChatRole, ChatState, RallyPaths } from "../../shared/ipc.ts";
+import { CHAT_HOT_LIMIT, CHAT_ROLE_MINIMUM, chatHotWindow, pendingChatDelivery } from "../../shared/chat-paging.ts";
 import type { ImSource } from "../../shared/connections.ts";
 import type { SelectModelInput, ThinkingLevelName } from "../../shared/models.ts";
 import type { Quote, QuoteRef, TaskContext } from "../../shared/task.ts";
@@ -45,6 +46,7 @@ const MAIN_TOOLS = ["read", "grep", "find", "ls"];
 const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "record_read", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
 const FRESH_HANDOFF_INTENT = new Set(["task_dispatch", "task_update", "schedule_create", "schedule_update", "task_approve", "task_resume", "task_steer", "task_answer", "task_cancel"]);
 const NEW_CONVERSATION_COMPACTIONS = 4;
+const CHAT_PAGE_LIMIT = 40;
 const REPLY_TIMEOUT_MS = 30_000;
 const REPLY_UNKNOWN = "无法确认回复是否送达；请核对原聊天。Rally 不会重发这条回复。";
 const TURN_INTERRUPTED = "无法确认原任务是否已执行，请核对已有进展。跳过后可发送新指令，Rally 不会重跑原任务。";
@@ -107,11 +109,10 @@ export class MainAgent {
 	private inboxPaused = false;
 	private preparingInput = false;
 	private inputError?: string;
-	private readonly receivedSubmissions = new Set<string>();
+	private chatStartSeq = 0;
 	private readonly imWaiters = new Map<string, (text: string | null) => void>();
 	private replying = false;
 	private inboxTimer?: NodeJS.Timeout;
-	private readonly receivedIm = new Set<string>();
 	private model: string | null = null;
 	private thinkingLevel: string | null = null;
 	private thinkingLevels: string[] = [];
@@ -195,7 +196,11 @@ export class MainAgent {
 	}
 
 	search(params: ChatSearchParams) {
-		const result = searchChat(this.history().filter(line => admittedLine(line)), params);
+		const result = searchChat({
+			last: () => this.events.lastChatId(),
+			find: id => this.chatLine(id),
+			lines: options => this.chatLines(options),
+		}, params);
 		return { ...result, messages: result.messages.map(message => ({ ...message,
 			quotable: this.quote({ id: message.id }) !== null,
 			...(params.id ? chatEvidence(this.events, message.id, true) : {}),
@@ -206,22 +211,74 @@ export class MainAgent {
 		})) };
 	}
 
-	/**
-	 * Retained history for search and memory upkeep. A new conversation clears the UI/model context,
-	 * not this record. Latest events replace earlier delivery/tool updates under the same message ID.
-	 */
-	history(since = -Infinity, until = Infinity): ChatLine[] {
-		const lines = new Map<number, ChatLine>();
-		for (const event of this.events.all()) {
-			if (event.kind !== "chat_message") continue;
-			const at = Number(event.data.at ?? event.at);
-			if (at < since || at > until) continue;
-			const line = chatLineFromEvent(event);
-			if (line) lines.set(Number(line.id.slice(1)), line);
+	/** Read one original from its latest persisted version, with the current host copy if present. */
+	private chatLine(id: number, toSeq?: number, afterSeq?:number): ChatLine | undefined {
+		if (toSeq === undefined) {
+			const live = this.messages.find(line => line.id === `#${id}`);
+			if (live) return live;
 		}
-		// Live lines carry delivery and attachment updates that the last append may not hold yet.
-		for (const line of this.messages) if (line.at >= since && line.at <= until) lines.set(Number(line.id.slice(1)), line);
-		return [...lines.values()].sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
+		for (const event of this.events.scan({ kinds:["chat_message"], key:`chat:${id}`, toSeq, afterSeq, reverse:true })) {
+			return chatLineFromEvent(event) ?? undefined;
+		}
+	}
+
+	private hasChatKey(key:string, afterSeq?:number): boolean {
+		return !this.events.scanRows({kinds:["chat_message"],key,afterSeq,reverse:true}).next().done;
+	}
+
+	private *chatLines(options: {min?:number;max?:number;reverse?:boolean;since?:number;until?:number;limit?:number;afterSeq?:number}): IterableIterator<ChatLine> {
+		let {min=1,max=this.events.lastChatId()} = options;
+		let remaining = options.limit ?? Infinity;
+		while (min <= max && remaining > 0) {
+			const count = Math.min(remaining,128);
+			let scanned = 0;
+			for (const id of this.events.chatIds({...options,min,max,limit:count})) {
+				scanned++;
+				if (options.reverse) max = id-1;
+				else min = id+1;
+				const line = this.chatLine(id, undefined, options.afterSeq);
+				if (line) { yield line; remaining--; }
+			}
+			if (scanned < count) return;
+		}
+	}
+
+	/** Retained originals across all logical conversations for a bounded-time memory pass. */
+	history(since: number, until: number): ChatLine[] {
+		return [...this.chatLines({since,until})].filter(line => line.at >= since && line.at <= until);
+	}
+
+	/** Current conversation only. Stable exclusive numeric ID cursor, pinned to the logical conversation. */
+	historyPage(input: unknown): ChatPage {
+		const { before, conversationId } = (input ?? {}) as {before?:unknown;conversationId?:unknown};
+		const logical = this.conversation?.id ?? "main";
+		if (conversationId !== logical || typeof before !== "number" || !Number.isSafeInteger(before) || before <= 0)
+			throw Error("CHAT_HISTORY_CURSOR_INVALID");
+		const messages:ChatLine[] = [];
+		let next: number | undefined;
+		let bytes = 0;
+		for (const line of this.chatLines({afterSeq:this.chatStartSeq,max:before-1,reverse:true,limit:CHAT_PAGE_LIMIT+1})) {
+			const size = Buffer.byteLength(JSON.stringify(line));
+			if (messages.length && (messages.length >= CHAT_PAGE_LIMIT || bytes + size > 512 * 1024)) {
+				next = Number(messages.at(-1)!.id.slice(1));
+				break;
+			}
+			messages.push(clone(line));
+			bytes += size;
+		}
+		return {conversationId:logical, messages:messages.reverse(), next};
+	}
+
+	private chatWindowBefore(): number | undefined {
+		const oldest = this.messages.at(-CHAT_HOT_LIMIT) ?? this.messages[0];
+		if (!oldest) return undefined;
+		const before = Number(oldest.id.slice(1));
+		return this.events.chatIds({afterSeq:this.chatStartSeq,max:before-1,reverse:true,limit:1}).next().done ? undefined : before;
+	}
+
+	private trimConversation(): void {
+		if (this.messages.length <= CHAT_HOT_LIMIT) return;
+		this.messages.splice(0,this.messages.length,...chatHotWindow(this.messages,this.activeInput));
 	}
 
 	recentContext(count: number): TaskContext[] { return recentChatContext(this.messages, count, this.contextBefore); }
@@ -237,14 +294,19 @@ export class MainAgent {
 
 	/** Freeze a user message (and optionally the confirmed proposal before it) into a Quote. */
 	quote(ref: QuoteRef): Quote | null {
-		const index = this.messages.findIndex((line) => line.id === ref.id);
-		if (index === -1) return null;
-		const line = this.messages[index];
-		if (line.role !== "user" || !admittedLine(line)) return null;
+		const id = /^#[1-9]\d*$/.test(ref.id) ? Number(ref.id.slice(1)) : 0;
+		if (!Number.isSafeInteger(id) || id < 1) return null;
+		const line = this.chatLine(id,undefined,this.chatStartSeq);
+		if (!line || line.role !== "user" || !admittedLine(line)) return null;
 		let text = line.text;
 		let kind: Quote["kind"] = "user";
 		if (ref.withProposal) {
-			const proposal = this.messages.slice(0, index).findLast(item => item.role !== "user" || !item.delivery || item.delivery.status === "done" || item.delivery.status === "processing");
+			let proposal:ChatLine | undefined;
+			for (const item of this.chatLines({afterSeq:this.chatStartSeq,max:id-1,reverse:true})) {
+				if (item.role === "user" && item.delivery && !["done","processing"].includes(item.delivery.status)) continue;
+				proposal = item;
+				break;
+			}
 			if (proposal?.role === "assistant" && proposal.text.trim()) {
 				text = `${proposal.text}\n\n${line.text}`;
 				kind = "proposal";
@@ -285,7 +347,7 @@ export class MainAgent {
 
 	/** Surface a supervisor fact in the conversation (system line, docs 01 §6). */
 	addSystemLine(text: string, relayId?: string, attachments?: ResourceRef[]): void {
-		if (relayId && this.messages.some((line) => line.relayId === relayId)) return;
+		if (relayId && this.hasChatKey(`relay:${relayId}`, this.events.latest("chat_reset")?.seq)) return;
 		this.addLine("system", text, false, relayId, undefined, attachments);
 	}
 
@@ -315,6 +377,7 @@ export class MainAgent {
 			inboxPaused: this.inboxPaused,
 			inactivity: this.inactivity?.(),
 			messages: this.messages.map(clone),
+			historyBefore: this.chatWindowBefore(),
 			header: { ...this.header },
 			conversation: this.conversation && { ...this.conversation },
 			busy: this.busy,
@@ -358,7 +421,7 @@ export class MainAgent {
 	/** Connector callbacks acknowledge durable acceptance, not the eventual model reply. */
 	async receiveFromIm(text: string, source: ImSource): Promise<string | null> {
 		if (this.disposed) throw Error("Rally 正在关闭，消息未接收");
-		if (!text.trim() || this.receivedIm.has(imKey(source))) return null;
+		if (!text.trim() || this.hasChatKey(`im:${imKey(source)}`)) return null;
 		const line = this.enqueue(text, [], source);
 		await this.wakeInbox(line);
 		return null;
@@ -367,7 +430,7 @@ export class MainAgent {
 	/** Await one reply for callers that need it; connectors use receiveFromIm. */
 	async sendFromIm(text: string, source: ImSource): Promise<string | null> {
 		if (this.disposed) throw Error("Rally 正在关闭，消息未接收");
-		if (!text.trim() || this.receivedIm.has(imKey(source))) return null;
+		if (!text.trim() || this.hasChatKey(`im:${imKey(source)}`)) return null;
 		const line = this.enqueue(text, [], source);
 		const result = new Promise<string | null>(resolve => this.imWaiters.set(line.id, resolve));
 		await this.wakeInbox(line);
@@ -378,7 +441,7 @@ export class MainAgent {
 		if (this.disposed) throw Error("Rally 正在关闭，消息未接收");
 		if (!text.trim() && !attachmentIds.length) return;
 		const submissionId = requestId ? `${actor}:${requestId}` : undefined;
-		if (submissionId && this.receivedSubmissions.has(submissionId)) return;
+		if (submissionId && this.hasChatKey(`submission:${submissionId}`)) return;
 		const resources = this.resources?.();
 		if (attachmentIds.length && !resources) throw Error("附件资源库不可用");
 		const attachments = resources ? resolveAttachments(resources, attachmentIds, actor) : [];
@@ -387,14 +450,13 @@ export class MainAgent {
 	}
 
 	private enqueue(text: string, attachments: ResourceRef[], source?: ImSource, submissionId?: string): ChatLine {
-		const line: ChatLine = { id: `#${this.nextLine++}`, role: "user", text, at: Date.now(), streaming: false,
+		const line: ChatLine = { id: this.allocateLineId(), role: "user", text, at: Date.now(), streaming: false,
 			delivery: { status: "queued" }, source, submissionId, ...(attachments.length ? { attachments } : {}) };
 		if (attachments.length) this.resources?.().retain(`message:${line.id}`, attachments.map(ref => ref.id));
 		// The message and its queued state are one append: no crash gap between acceptance and intake.
 		this.logLine(line);
 		this.messages.push(line);
-		if (source) this.receivedIm.add(imKey(source));
-		if (submissionId) this.receivedSubmissions.add(submissionId);
+		this.trimConversation();
 		this.emit({ type: "message", message: clone(line) });
 		return line;
 	}
@@ -428,8 +490,9 @@ export class MainAgent {
 			return;
 		}
 		if (!("id" in input) || typeof input.id !== "string") throw Error("缺少消息编号");
-		const line = this.messages.find(item => item.id === input.id && item.role === "user");
-		if (!line?.delivery) throw Error("找不到收件箱消息");
+		const id = /^#[1-9]\d*$/.test(input.id) ? Number(input.id.slice(1)) : 0;
+		const line = id > 0 ? this.chatLine(id,undefined,this.chatStartSeq) : undefined;
+		if (line?.role !== "user" || !line.delivery || !pendingChatDelivery(line.delivery)) throw Error("找不到收件箱消息");
 		const reply = line.delivery.reply;
 		if (input.action === "cancel") {
 			if (reply?.status === "pending" || (reply?.status === "failed" && reply.notSent)) {
@@ -471,6 +534,7 @@ export class MainAgent {
 		if (line.delivery?.retried) delivery.retried = true;
 		this.logLine({ ...line, delivery });
 		line.delivery = delivery;
+		this.trimConversation();
 		this.emit({ type: "message", message: clone(line) });
 	}
 
@@ -535,7 +599,7 @@ export class MainAgent {
 		if (this.replying || !this.reply || this.disposed || !this.canRun()) return;
 		this.replying = true;
 		try {
-			for (const line of this.messages) {
+			for (const line of [...this.messages]) {
 				const reply = line.delivery?.reply;
 				if (this.disposed || !this.canRun()) break;
 				if (reply?.status !== "pending" || !line.source || !this.canReply?.(line.source)) continue;
@@ -666,7 +730,9 @@ export class MainAgent {
 				this.switching = true;
 				try {
 					this.events.append("router_handoff", { logicalId, baseEpoch, epoch: execution.epoch, executionId,
-						snapshotId: execution.snapshotId, seedFile: execution.seedFile, digest: execution.digest, asOfSeq });
+						snapshotId: execution.snapshotId, seedFile: execution.seedFile, digest: execution.digest, asOfSeq,
+						intentFloor: this.messages.filter(line => line.delivery?.status === "queued" ||
+							line.delivery?.status === "failed" && line.delivery.notStarted).map(line => line.id) });
 					// No await and no user callbacks between commit and revocation of the old lease.
 					this.execution = execution;
 					this.markRouterIntentFloor();
@@ -823,6 +889,7 @@ export class MainAgent {
 				this.routerIntentFloor = undefined;
 				this.unsubscribe?.();
 				this.messages.length = 0;
+				this.chatStartSeq = event.seq;
 				this.contextBefore = undefined;
 				this.streaming = null;
 				this.toolLines.clear();
@@ -1131,7 +1198,7 @@ export class MainAgent {
 
 	private startStreaming(): void {
 		this.finishStreaming();
-		this.streaming = { line: { id: `#${this.nextLine++}`, role: "assistant", text: "", at: Date.now(), streaming: true, replyTo: this.activeInput?.id } };
+		this.streaming = { line: { id: this.allocateLineId(), role: "assistant", text: "", at: Date.now(), streaming: true, replyTo: this.activeInput?.id } };
 	}
 
 	private updateStreaming(message: unknown): void {
@@ -1140,7 +1207,10 @@ export class MainAgent {
 		if (!streaming) return;
 		Object.assign(streaming.line, assistantContent(message));
 		if (!streaming.line.text.trim() && !streaming.line.blocks?.length) return;
-		if (!this.messages.includes(streaming.line)) this.messages.push(streaming.line);
+		if (!this.messages.includes(streaming.line)) {
+			this.messages.push(streaming.line);
+			this.trimConversation();
+		}
 		this.emit({ type: "message", message: clone(streaming.line) });
 	}
 
@@ -1156,9 +1226,10 @@ export class MainAgent {
 	}
 
 	private addLine(role: ChatRole, text: string, streaming = false, relayId?: string, source?: ImSource, attachments?: ResourceRef[]): ChatLine {
-		const line: ChatLine = { id: `#${this.nextLine++}`, role, text, at: Date.now(), streaming, relayId, source, ...(attachments?.length ? { attachments } : {}) };
+		const line: ChatLine = { id: this.allocateLineId(), role, text, at: Date.now(), streaming, relayId, source, ...(attachments?.length ? { attachments } : {}) };
 		if (attachments?.length) this.resources?.().retain(`message:${line.id}`, attachments.map(ref => ref.id));
 		this.messages.push(line);
+		this.trimConversation();
 		if (!streaming) this.logLine(line);
 		this.emit({ type: "message", message: clone(line) });
 		return line;
@@ -1190,6 +1261,11 @@ export class MainAgent {
 		const call = line.toolCalls?.find(call => call.id === toolCallId);
 		if (call) call.attachments = attachments;
 		this.logLine(line); this.emit({ type: "message", message: clone(line) });
+	}
+
+	private allocateLineId(): string {
+		this.nextLine = Math.max(this.nextLine, this.events.lastChatId() + 1);
+		return `#${this.nextLine++}`;
 	}
 
 	private logLine(line: ChatLine): void {
@@ -1247,40 +1323,43 @@ export class MainAgent {
 	}
 
 	private replay(): void {
-		for (const event of this.events.all()) {
-			if (event.kind === "chat_queue_paused") this.inboxPaused = event.data.paused === true;
-			if (event.kind === "router_handoff") {
-				const { executionId, epoch, baseEpoch, logicalId, seedFile, snapshotId, asOfSeq, digest } = event.data;
-				if (logicalId !== (this.conversation?.id ?? "main") || baseEpoch !== (this.execution?.epoch ?? 0) ||
-					epoch !== Number(baseEpoch) + 1 || asOfSeq !== event.seq - 1 || typeof executionId !== "string" ||
-					!/^[a-f0-9-]{36}$/.test(executionId) || typeof seedFile !== "string" || !/^[A-Za-z0-9_-]+\.jsonl$/.test(seedFile) ||
-					typeof snapshotId !== "string" || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw Error("ROUTER_COMMIT_INVALID");
-				this.execution = { id: executionId, epoch: Number(epoch), seedFile, snapshotId, digest };
-				this.markRouterIntentFloor();
-				continue;
-			}
-			if (event.kind === "chat_reset") {
-				this.execution = undefined;
-				this.routerIntentFloor = undefined;
-				const id = event.data.conversationId;
-				if (typeof id === "string" && /^[0-9a-f-]{36}$/.test(id)) this.conversation = { id, at: event.at };
-				this.messages.length = 0;
-				continue;
-			}
-			if (event.kind !== "chat_message") continue;
-			const line = chatLineFromEvent(event);
-			if (!line) continue;
-			if (line.source?.platform === "feishu" || line.source?.platform === "qq") this.receivedIm.add(imKey(line.source));
-			if (line.submissionId) this.receivedSubmissions.add(line.submissionId);
-			const index = this.messages.findIndex((item) => item.id === line.id);
-			if (index === -1) this.messages.push(line);
-			else this.messages[index] = line;
-			this.nextLine = Math.max(this.nextLine, Number(line.id.slice(1)) + 1);
+		const reset = this.events.latest("chat_reset");
+		const logical = reset?.data.conversationId;
+		if (typeof logical === "string" && /^[0-9a-f-]{36}$/.test(logical)) this.conversation = {id:logical, at:reset!.at};
+		this.chatStartSeq = reset?.seq ?? 0;
+		this.inboxPaused = this.events.latest("chat_queue_paused")?.data.paused === true;
+		const head = this.events.lastChatId();
+		this.nextLine = head + 1;
+		for (const event of this.events.scan({kinds:["router_handoff"],afterSeq:reset?.seq})) {
+			const { executionId, epoch, baseEpoch, logicalId, seedFile, snapshotId, asOfSeq, digest, intentFloor } = event.data;
+			if (logicalId !== (this.conversation?.id ?? "main") || baseEpoch !== (this.execution?.epoch ?? 0) ||
+				epoch !== Number(baseEpoch) + 1 || asOfSeq !== event.seq - 1 || typeof executionId !== "string" ||
+				!/^[a-f0-9-]{36}$/.test(executionId) || typeof seedFile !== "string" || !/^[A-Za-z0-9_-]+\.jsonl$/.test(seedFile) ||
+				typeof snapshotId !== "string" || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw Error("ROUTER_COMMIT_INVALID");
+			this.execution = { id:executionId, epoch:Number(epoch), seedFile, snapshotId, digest };
+			const lastId = this.events.lastChatId(event.seq - 1);
+			const unadmitted = Array.isArray(intentFloor)
+				? intentFloor.filter((id):id is string => typeof id === "string" && /^#[1-9]\d*$/.test(id) && Number(id.slice(1)) <= lastId)
+				: [...this.events.chatPendingIds(event.seq-1)].flatMap(id => {
+					const line = this.chatLine(id,event.seq-1,this.chatStartSeq);
+					return line?.delivery?.status === "queued" || line?.delivery?.status === "failed" && line.delivery.notStarted ? [line.id] : [];
+				});
+			this.routerIntentFloor = {lastId,unadmitted:new Set(unadmitted)};
+		}
+
+		const tail = new Set<number>();
+		for (const id of this.events.chatIds({afterSeq:this.chatStartSeq,reverse:true,limit:CHAT_HOT_LIMIT})) tail.add(id);
+		for (const [role,limit] of Object.entries(CHAT_ROLE_MINIMUM))
+			for (const id of this.events.chatIds({afterSeq:this.chatStartSeq,reverse:true,role,limit})) tail.add(id);
+		for (const id of this.events.chatPendingIds()) tail.add(id);
+		for (const id of [...tail].sort((a,b) => a-b)) {
+			const line = this.chatLine(id,undefined,this.chatStartSeq);
+			if (line) this.messages.push(line);
 		}
 	}
 
 	private recoverInbox(): void {
-		for (const line of this.messages) {
+		for (const line of [...this.messages]) {
 			const delivery = line.delivery;
 			if (!delivery) continue;
 			const uncertainTurn = delivery.status === "processing" || (delivery.status === "failed" && !delivery.notStarted);

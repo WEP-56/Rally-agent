@@ -122,15 +122,22 @@ export class Coach {
 	}
 
 	private lastRun(kind: "memory" | "idea") {
-		return this.options.events.ofKind("coach_run").findLast(event => event.data.kind === kind);
+		for (const event of this.options.events.scan({ kinds: ["coach_run"], key: "coach:" + kind, reverse: true })) return event;
+		return undefined;
 	}
 
 	private ideaAllowed(settings: CoachSettings, lines: ChatLine[], now: number): boolean {
+		if (!settings.ideasPerDay) return false;
 		const midnight = new Date(now).setHours(0, 0, 0, 0);
-		if (this.options.events.ofKind("coach_run").filter(event => event.data.kind === "idea" && event.at >= midnight).length >= settings.ideasPerDay) return false;
+		let count = 0;
+		for (const _event of this.options.events.scan({ kinds: ["coach_run"], key: "coach:idea", sinceAt: midnight, reverse: true })) {
+			if (++count >= settings.ideasPerDay) return false;
+		}
 		// Do not stack unprompted messages while the user has been away.
-		const raised = this.options.events.ofKind("idea_raised").at(-1)?.at;
-		return raised === undefined || lines.some(line => line.role === "user" && line.at > raised) || this.options.events.ofKind("user_seen").some(event => event.at > raised);
+		const raised = this.options.events.latest("idea_raised")?.at;
+		if (raised === undefined || lines.some(line => line.role === "user" && line.at > raised)) return true;
+		for (const _event of this.options.events.scan({ kinds: ["user_seen"], sinceAt: raised + 1, reverse: true })) return true;
+		return false;
 	}
 
 	private async memoryRun(now: number): Promise<void> {
@@ -151,14 +158,17 @@ export class Coach {
 		const summaries: string[] = [];
 		const batchUsage: ReturnType<AgentSession["getSessionStats"]>[] = [];
 		try {
+			const scheduleChanges = [];
+			for (const event of events.scan({ kinds: ["schedule_changed"], sinceAt: since + 1, reverse: true })) {
+				const plan = event.data.schedule as ScheduledTask | undefined;
+				scheduleChanges.push({ at: event.at, id: plan?.id ?? event.data.id, deleted: event.data.deleted, revision: plan?.revision,
+					title: plan?.title, timing: plan?.timing, enabled: plan?.enabled });
+				if (scheduleChanges.length === 50) break;
+			}
 			const background = [
 				`## Tasks in this period\n${taskDigest(this.options.tasks().filter(task => task.createdAt > since || (task.ended?.at ?? 0) > since))}`,
 				`## Scheduled plans\n${scheduleDigest(this.options.schedules())}`,
-				`## Schedule changes (bounded summaries)\n${clipText(JSON.stringify(events.ofKind("schedule_changed").filter(event => event.at > since).slice(-50).map(event => {
-					const plan = event.data.schedule as ScheduledTask | undefined;
-					return { at: event.at, id: plan?.id ?? event.data.id, deleted: event.data.deleted, revision: plan?.revision,
-						title: plan?.title, timing: plan?.timing, enabled: plan?.enabled };
-				})), 8000)}`,
+				`## Schedule changes (bounded summaries)\n${clipText(JSON.stringify(scheduleChanges.reverse()), 8000)}`,
 			].join("\n\n");
 			for (const [index, batch] of batches.entries()) {
 				if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
@@ -189,7 +199,7 @@ export class Coach {
 	private async ideaRun(lines: ChatLine[]): Promise<void> {
 		const { events, memory } = this.options;
 		const now = this.now();
-		const conversation = events.ofKind("chat_reset").at(-1)?.seq;
+		const conversation = events.latest("chat_reset")?.seq;
 		const tasks = this.options.tasks();
 		try {
 			const input = [
@@ -198,14 +208,14 @@ export class Coach {
 				`## Recent conversation\n${transcript(lines, now - LOOKBACK)}`,
 				`## Tasks (open, and finished in the last three days)\n${taskDigest(tasks.filter(task => !task.ended || task.ended.at > now - LOOKBACK))}`,
 				`## Scheduled plans\n${scheduleDigest(this.options.schedules())}`,
-				`## When the user was around (last seven days)\n${[...events.ofKind("user_seen").map(event => event.at), ...lines.filter(line => line.role === "user").map(line => line.at)].filter(at => at > now - 7 * DAY).sort().map(stamp).join(", ") || "(not seen)"}`,
-				`## Ideas raised in the last two weeks\n${events.ofKind("idea_raised").filter(event => event.at > now - 14 * DAY).map(event => `${stamp(event.at)} ${String(event.data.title)}: ${String(event.data.question)}`).join("\n") || "(none)"}`,
+				`## When the user was around (last seven days)\n${[...Array.from(events.scan({ kinds: ["user_seen"], sinceAt: now - 7 * DAY + 1 }), event => event.at), ...lines.filter(line => line.role === "user").map(line => line.at)].filter(at => at > now - 7 * DAY).sort().map(stamp).join(", ") || "(not seen)"}`,
+				`## Ideas raised in the last two weeks\n${Array.from(events.scan({ kinds: ["idea_raised"], sinceAt: now - 14 * DAY + 1 }), event => `${stamp(event.at)} ${String(event.data.title)}: ${String(event.data.question)}`).join("\n") || "(none)"}`,
 				`## What Rally can do\n${await this.options.capabilities()}`,
 			].join("\n\n");
 			const reply = await this.run(COACH_IDEA_PROMPT, input, this.options.agentDir, []);
 			if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
 			// A conversation may have been replaced while the disposable idea session was running.
-			if (events.ofKind("chat_reset").at(-1)?.seq !== conversation) {
+			if (events.latest("chat_reset")?.seq !== conversation) {
 				events.append("coach_run", { kind: "idea", result: "skipped", reason: "conversation_changed", startedAt: now, endedAt: this.now(), model: this.options.settings().model, usage: this.usage });
 				return;
 			}
@@ -326,7 +336,8 @@ function clock(now: number): string { return `Current time: ${stamp(now)} (${Int
 function conversationLines(lines: ChatLine[]): ChatLine[] {
 	return lines.flatMap(line => {
 		if ((line.role !== "user" && line.role !== "assistant") || line.streaming || line.relayId ||
-			line.delivery?.status === "queued" || line.delivery?.status === "cancelled") return [];
+			line.delivery?.status === "queued" || line.delivery?.status === "cancelled" ||
+			(line.delivery?.status === "failed" && line.delivery.notStarted)) return [];
 		const text = line.role === "assistant" && line.blocks?.length
 			? line.blocks.flatMap(block => block.type === "text" ? [block.text] : []).join("") : line.text;
 		return text.trim() ? [{ id: line.id, role: line.role, at: line.at, text, streaming: false, source: line.source, replyTo: line.replyTo }] : [];

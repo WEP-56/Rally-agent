@@ -154,6 +154,8 @@ export interface Task {
 }
 
 export interface TaskView {
+	/** Stable first-event cursor, exclusive, for the next older assistant-message page. */
+	olderMessagesBefore?: number;
 	/** The cloud board omits transcripts and file/tool details until this task is opened. */
 	detailsDeferred?: boolean;
 	schedule?: Task["schedule"];
