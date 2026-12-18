@@ -234,6 +234,10 @@ export class WorkerManager {
 			allowedIds: () => [...task.quotes, ...task.inputs.flatMap(input => input.quotes ?? [])].flatMap(quote => quote.attachments?.map(ref => ref.id) ?? [])
 				.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.timeline(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
 			publish: (id: string, refs: ResourceRef[]) => this.publish(task, run, id, refs) } : undefined;
+		// Bound to these host-owned definitions, never to a tool's description,
+		// request method, MCP annotations or a model-supplied read-only flag.
+		const observations = new Set<ToolDefinition>();
+		const observation = (tool: ToolDefinition) => { observations.add(tool); return tool; };
 		const observeExtension = (extension: ExtensionFactory): ExtensionFactory => api => extension({ ...api, registerTool: tool => api.registerTool(this.observeTool(task, run, tool)) });
 		const { session } = await createRoleSession({
 			// Completed tasks may still finish their final sentence; inactivity alone stops that request.
@@ -258,7 +262,8 @@ export class WorkerManager {
 			tools: [],
 			customTools: [...this.options.createTools(task), ...buildTools(task, versions, (path) => this.assertWritable(task, run, path), this.options.processes),
 				...(this.options.credentials ? [createCredentialListTool(this.options.credentials)] : []),
-				...(this.options.agentBrowser ? createBrowserTools(this.options.agentBrowser, task, run, this.options.gates, browserFiles) : []),
+				...(this.options.agentBrowser ? createBrowserTools(this.options.agentBrowser, task, run, this.options.gates, browserFiles)
+					.map(tool => tool.name === "browser_snapshot" || tool.name === "browser_screenshot" ? observation(tool) : tool) : []),
 				...createQqMailTools(this.options.qqMail, { task, run, gates: this.options.gates, audit: this.options.audit, store, permissions: new McpStore(paths.agentDir) }),
 				...(this.options.ssh && this.options.sshSessions ? createSshTools(this.options.ssh, this.options.sshSessions, { task, run, gates: this.options.gates, audit: this.options.audit, store, permissions: new McpStore(paths.agentDir) }) : []),
 				...createJobTools(this.options.jobs, task, run),
@@ -266,13 +271,13 @@ export class WorkerManager {
 				headless(createFileDeleteTool({ task, run, store, versions, gates: this.options.gates, isActive: networkHost.isActive })),
 				createGitTool({ task, run, store, gates: this.options.gates, audit: this.options.audit, isActive: networkHost.isActive }, managedGitRunner(this.options.processes, task.id)),
 				createGithubTool({ task, run, store, audit: this.options.audit, isActive: networkHost.isActive }, managedGithubRunner(this.options.processes, task.id)),
-				createFetchPageTool(this.options.network, networkHost),
-				...createWorldTools(this.options.network, networkHost),
+				observation(createFetchPageTool(this.options.network, networkHost)),
+				...createWorldTools(this.options.network, networkHost).map(observation),
 				createHttpRequestTool(this.options.network, networkHost, this.options.credentials),
-				...(providers ? [createWebSearchTool(providers, networkHost)] : []),
+				...(providers ? [observation(createWebSearchTool(providers, networkHost))] : []),
 				...(providers && resources ? [createWorkerImageTool({ providers, store: resources, owner: `task:${task.id}`,
 					active: networkHost.isActive, publish: (id, refs) => this.publish(task, run, id, refs) }, networkHost)] : []),
-			].map((tool) => this.guardTool(task, run, tool)),
+			].map(tool => this.guardTool(task, run, tool, observations.has(tool))),
 		});
 		if (this.disposed || this.options.canRun?.() === false || task.ended || run.endedAt || opening.controller.signal.aborted) {
 			await closeRoleSession(session);
@@ -614,7 +619,7 @@ export class WorkerManager {
 
 	/** Wrap the invocation, not the UI event: direct calls, dynamically registered MCP
 	 * tools, and nested codemode calls all execute the registered definition. */
-	private observeTool<P extends TSchema, D, S>(task: Task, run: TaskRun, tool: ToolDefinition<P, D, S>): ToolDefinition<P, D, S> {
+	private observeTool<P extends TSchema, D, S>(task: Task, run: TaskRun, tool: ToolDefinition<P, D, S>, hostObservation = false): ToolDefinition<P, D, S> {
 		return { ...tool, execute: async (id, params, signal, update, ctx) => {
 			signal?.throwIfAborted();
 			if (this.disposed || this.options.canRun?.() === false || task.ended || run.endedAt) throw new WorkerError("TASK_ENDED", "任务或运行已停止");
@@ -625,7 +630,7 @@ export class WorkerManager {
 			}
 			try {
 				return await this.options.store.operations.execute(task, run, id, tool.name, params,
-					() => tool.execute(id, params, signal, update, ctx), result => result.isError === true);
+					() => tool.execute(id, params, signal, update, ctx), result => result.isError === true, hostObservation);
 			} finally {
 				const ops = this.options.store.operations;
 				if (!this.disposed && this.options.canRun?.() !== false && ops.unresolved(task).length && !task.ended && !run.endedAt) {
@@ -649,7 +654,7 @@ export class WorkerManager {
 		} };
 	}
 
-	private guardTool(task: Task, run: TaskRun, tool: ToolDefinition): ToolDefinition {
+	private guardTool(task: Task, run: TaskRun, tool: ToolDefinition, hostObservation = false): ToolDefinition {
 		return { ...tool, execute: async (id, params, signal, onUpdate, ctx) => {
 			if (this.disposed || this.options.canRun?.() === false || task.ended || run.endedAt) throw new WorkerError("TASK_ENDED", "任务或运行已暂停或结束，不能再调用工具");
 			let input = params;
@@ -672,7 +677,7 @@ export class WorkerManager {
 				}
 				if (!result.isError && access && access.kind !== "shell") this.options.store.recordAccess(task.id, access);
 				return result;
-			} }).execute(id, input, signal, onUpdate, ctx);
+			} }, hostObservation).execute(id, input, signal, onUpdate, ctx);
 		} };
 	}
 
@@ -757,7 +762,7 @@ export class WorkerManager {
 			case "tool_execution_end":
 				{
 					const call = this.options.store.timeline(worker.taskId).find((item) => item.id === `${worker.runId}:${event.toolCallId}`);
-					if (call) this.options.store.recordTool(worker.taskId, { ...call, status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result) });
+					if (call) this.options.store.recordTool(worker.taskId, { ...call, status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result), evidence: this.options.store.captureToolEvidence(event.result) });
 				}
 				this.finishTool(worker);
 				return;

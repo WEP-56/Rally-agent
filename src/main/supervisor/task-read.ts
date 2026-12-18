@@ -9,7 +9,7 @@ export const TaskReadSchema = Type.Object({
 	taskId: Type.Optional(Type.String()),
 	view: Type.Optional(Type.Union([
 		Type.Literal("board"), Type.Literal("card"), Type.Literal("report"), Type.Literal("runs"), Type.Literal("files"), Type.Literal("timeline"),
-		Type.Literal("jobs"), Type.Literal("services"), Type.Literal("inputs"), Type.Literal("context"), Type.Literal("requirements"), Type.Literal("questions"), Type.Literal("gates"),
+		Type.Literal("jobs"), Type.Literal("services"), Type.Literal("operations"), Type.Literal("inputs"), Type.Literal("context"), Type.Literal("requirements"), Type.Literal("questions"), Type.Literal("gates"),
 	])),
 	offset: Type.Optional(Type.Integer({ minimum: 0 })),
 	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
@@ -96,9 +96,17 @@ function readTaskView(store: TaskStore, task: Task, params: TaskReadParams): Rec
 			const { items, ...paging } = page([...(task.services ?? [])].reverse(), params);
 			return { services: items, ...paging };
 		}
+		case "operations": {
+			const unresolved = new Set(store.operations.unresolved(task).map(operation => operation.runId + ":" + operation.id));
+			const records = store.operations.list(task.id).filter(operation => operation.signature).reverse();
+			const { items, ...paging } = page(records, params);
+			return { operations: items.map(({ id, tool, runId, state, jobId }) => ({
+				id, tool, runId, state, jobId, reconcileOnly: unresolved.has(runId + ":" + id),
+			})), ...paging, note: "Host invocation status is not external delivery, authorization, or rollback. Verify unresolved effects before acting." };
+		}
 		case "timeline": {
 			// Tool inputs are bounded summaries; outputs and full worker messages are excluded.
-			const { items, ...paging } = page(store.timeline(task.id).reverse().map(({ output: _output, ...call }) => call), params);
+			const { items, ...paging } = page(store.timeline(task.id).reverse().map(({ output: _output, evidence: _evidence, ...call }) => call), params);
 			return { timeline: items, ...paging };
 		}
 		case "files": {

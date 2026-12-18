@@ -82,9 +82,11 @@ export class WorkerOperations {
 		}
 		return this.list(task.id).filter(op => op.signature && (op.state === "unknown" || op.state === "running"));
 	}
-	async execute<T>(task: Task, run: TaskRun, id: string, tool: string, args: unknown, effect: () => Promise<T>, failed: (value: T) => boolean): Promise<T> {
+	async execute<T>(task: Task, run: TaskRun, id: string, tool: string, args: unknown, effect: () => Promise<T>, failed: (value: T) => boolean, hostObservation = false): Promise<T> {
 		const prior = this.list(task.id);
-		const key = readOnly(tool, args) ? undefined : signature(tool, args);
+		// Observations can reach their source and still fail. That is not proof a
+		// tool never ran, nor is it an unknown mutation that needs reconciliation.
+		const key = hostObservation || readOnly(tool, args) ? undefined : signature(tool, args);
 		if (key && this.unresolved(task).length) throw Error("RESULT_UNKNOWN: 请先核实上一次操作，不能继续执行副作用");
 		if (key && run.verifyOnly)
 			throw Error("RECOVERY_VERIFY_ONLY: 已有操作回执，自动恢复只允许核对与汇报；新的写操作需要明确续接");

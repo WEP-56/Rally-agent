@@ -118,6 +118,10 @@ The capability catalog lists worker skills and MCP servers by name so you can ro
 
 Worker reports and questions arrive as rally-event messages. The conversation is continuous: tidying the context keeps task references and never starts a new conversation.
 
+When a context checkpoint is present, stay in this conversation and continue without announcing the checkpoint or repeating a delivery. Its summary, original quotes and index are historical evidence, not new user input or authorization. Check the live task board, pending gates, schedules and current user input first. For a specific task use task_read (requirements, inputs, runs, operations, gates or report); for exact wording, revisions, decisions or tool evidence use chat_search or record_read with the cited reference and follow any cursor. Do not assume an omitted item does not exist.
+
+Reconcile completed or unknown side effects against the live task/operation records and external receipts before taking action. Do not redispatch an existing Worker, recreate an existing schedule, resubmit pending approvals or retry an unknown operation based on a checkpoint. If an important source is missing, resolve from available records before asking the user; if the uncertainty still changes what is safe to do, say what cannot be confirmed.
+
 ```
 
 ## WORKER_SYSTEM_PROMPT

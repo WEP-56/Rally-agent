@@ -27,6 +27,7 @@ import type { ServiceRecord } from "../../shared/services.ts";
 import type { EventKind, EventLog, LoggedEvent } from "./event-log.ts";
 import type { AuditLog } from "./audit.ts";
 
+import { captureToolEvidence } from "./record-evidence.ts";
 import { WorkerOperations, type WorkerOperation } from "./worker-operations.ts";
 
 export interface CreateTaskInput {
@@ -228,6 +229,8 @@ export class TaskStore {
 		const task = this.require(taskId);
 		return (this.activities.get(taskId) ?? []).map((call) => ({ ...call, status: call.status === "running" && (task.ended || task.runs.find((run) => run.id === call.runId)?.endedAt || task.runs.every((run) => run.endedAt)) ? "interrupted" as const : call.status }));
 	}
+
+	captureToolEvidence(result: unknown): ToolCall["evidence"] { return captureToolEvidence(this.events, result); }
 
 	recordTool(taskId: string, call: ToolCall): void {
 		const task = this.require(taskId);

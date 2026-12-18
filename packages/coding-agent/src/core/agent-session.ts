@@ -38,7 +38,10 @@ import {
 	contentText,
 	getCurrentSystemMessage,
 	getCurrentTools,
+	getToolStateChanges,
+	retryAssistantCall,
 	retryDelayMs,
+	toToolDeclaration,
 } from "@rally/ai";
 import type {
 	AssistantMessage,
@@ -73,6 +76,17 @@ import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
+import {
+	buildContinuityRequest,
+	type ContinuityCompactionHost,
+	type ContinuityPlan,
+	type ContinuityRebuildRequest,
+	continuityProjection,
+	getContinuityBudgets,
+	prepareContinuity,
+	readContinuityDraft,
+	renderContinuityDraft,
+} from "./compaction/continuity.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
@@ -516,6 +530,7 @@ export class AgentSession {
 
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	private _continuityHost?: ContinuityCompactionHost;
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -2961,6 +2976,147 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	/** Rally can opt its Router into source-backed compaction, without changing generic Pi callers. */
+	setContinuityCompaction(host: ContinuityCompactionHost): void {
+		this._continuityHost = host;
+	}
+
+	private async _buildContinuityCandidate(
+		host: ContinuityCompactionHost,
+		plan: ContinuityPlan,
+		model: Model<any>,
+		customInstructions: string | undefined,
+		signal: AbortSignal,
+		reason: "manual" | "threshold" | "overflow",
+	) {
+		const manager = this.sessionManager;
+		const leaf = manager.getLeafId();
+		const queued = [...this.getPendingCustomMessages(), ...this.agent.peekQueuedMessages()];
+		const since = plan.previous?.verifiedThrough;
+		let verifiedRefs = plan.previous?.verifiedRefs;
+		const priorVerifiedRefs = verifiedRefs;
+		const snapshot = structuredClone(host.readSnapshot(since, priorVerifiedRefs));
+		const assertCurrent = () => {
+			signal.throwIfAborted();
+			const nowQueued = [...this.getPendingCustomMessages(), ...this.agent.peekQueuedMessages()];
+			if (
+				manager !== this.sessionManager ||
+				manager.getLeafId() !== leaf ||
+				this.model !== model ||
+				nowQueued.length !== queued.length ||
+				nowQueued.some((value, i) => value !== queued[i]) ||
+				(host.currentRevision?.() ?? host.readSnapshot(since, priorVerifiedRefs).revision) !== snapshot.revision
+			)
+				throw new Error("CONTINUITY_STALE: new input or runtime revision; keeping old projection");
+		};
+		const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
+		const budgets = getContinuityBudgets(plan, host, model, reserve);
+		const required = new Set(snapshot.requiredSources.map((source) => source.ref));
+		const evidence = (snapshot.evidence ?? []).filter((source) => !required.has(source.ref));
+		const input: ContinuityRebuildRequest = {
+			snapshot,
+			since,
+			verifiedRefs: priorVerifiedRefs ?? [],
+			evidence,
+			previousSummary: plan.previousSummary,
+			signal,
+			summaryBudget: budgets.summary,
+			indexBudget: budgets.index,
+		};
+		let depth = plan.previous ? plan.previous.depth + 1 : plan.previousSummary ? 1 : 0;
+		let verifiedThrough = since;
+		let rendered: ReturnType<typeof renderContinuityDraft> | undefined;
+		let usage: Usage | undefined;
+		if (depth >= 3 && host.rebuild && !snapshot.incomplete) {
+			try {
+				const rebuilt = await host.rebuild(input);
+				if (rebuilt) {
+					rendered = renderContinuityDraft(rebuilt, input, [...snapshot.requiredSources, ...evidence], model);
+					depth = 0;
+					verifiedThrough = snapshot.through;
+					verifiedRefs = rendered.criticalRefs;
+				}
+			} catch {
+				// A failed rebuild never replaces the projection or resets semantic depth.
+			}
+			assertCurrent();
+		}
+		if (!rendered) {
+			if (depth >= 5)
+				throw new Error("CONTINUITY_REBUILD_REQUIRED: keeping original context until evidence is verified");
+			const request = await this._getSummarizationRequestAuth(model, signal);
+			const { context, maxTokens, admitted } = buildContinuityRequest(
+				plan,
+				input,
+				request.model,
+				customInstructions,
+			);
+			assertCurrent();
+			const policy = this._retryPolicy();
+			const response = await retryAssistantCall(
+				async () =>
+					(
+						await this.agent.streamFunction(request.model, context, {
+							signal,
+							apiKey: request.apiKey,
+							headers: request.headers,
+							env: request.env,
+							cacheRetention: "none",
+							maxTokens,
+							...(policy.enabled && { maxRetries: 0 }),
+							onPayload: (payload, routedModel) => {
+								const size = Math.max(
+									estimateRequestInput(context.messages, routedModel),
+									estimateProviderInput(payload),
+								);
+								if (
+									routedModel.contextWindow > 0 &&
+									size + (providerOutputLimit(payload) ?? maxTokens) > routedModel.contextWindow
+								) {
+									throw new Error("SUMMARY_BUDGET_EXCEEDED: candidate provider request over budget");
+								}
+							},
+						})
+					).result(),
+				policy,
+				signal,
+				this._summarizationRetryCallbacks({ source: "compaction", reason }),
+			);
+			if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall"))
+				throw new Error("CONTINUITY_INVALID: incomplete candidate response");
+			rendered = renderContinuityDraft(readContinuityDraft(contentText(response.content)), input, admitted, model);
+			usage = response.usage;
+		}
+		const projected = continuityProjection(plan, rendered.summary);
+		const transformed = (await host.previewContext?.(projected, signal)) ?? projected;
+		const normalized = await this.agent.convertToLlm(transformed);
+		const changedTools = getToolStateChanges(
+			getCurrentTools(normalized),
+			this.agent.state.tools.map(toToolDeclaration),
+		);
+		if (changedTools.toolsAdded.length || changedTools.toolsRemoved.length) {
+			normalized.push({ role: "system", content: "", timestamp: Date.now(), ...changedTools });
+		}
+		if (model.contextWindow > 0 && estimateRequestInput(normalized, model) + reserve + 128 > model.contextWindow) {
+			throw new Error("CONTINUITY_BUDGET: candidate with live context does not fit; keeping original projection");
+		}
+		return {
+			assertCurrent,
+			summary: rendered.summary,
+			usage,
+			details: {
+				continuity: {
+					depth,
+					total: (plan.previous?.total ?? plan.baselineTotal) + 1,
+					through: snapshot.through,
+					verifiedThrough,
+					verifiedRefs,
+					refs: rendered.refs,
+				},
+			},
+		};
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
@@ -3022,9 +3178,12 @@ export class AgentSession {
 
 			const settings = this.settingsManager.getCompactionSettings(model);
 			const pathEntries = this.sessionManager.getBranch();
+			const leaf = this.sessionManager.getLeafId();
+			const host = this._continuityHost;
+			const continuity = host && prepareContinuity(pathEntries);
 
 			const preparation = prepareCompaction(pathEntries, settings);
-			if (!preparation) {
+			if (host ? !continuity : !preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
 				if (lastEntry?.type === "compaction") {
@@ -3035,7 +3194,7 @@ export class AgentSession {
 
 			let extensionCompaction: CompactionResult | undefined;
 
-			if (this._extensionRunner.hasHandlers("session_before_compact")) {
+			if (preparation && this._extensionRunner.hasHandlers("session_before_compact")) {
 				const result = (await this._extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
@@ -3058,12 +3217,26 @@ export class AgentSession {
 			}
 
 			let summary: string;
-			let firstKeptEntryId: string;
+			let firstKeptEntryId: string | null;
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
 
-			if (extensionCompaction) {
+			let checkCandidate: (() => void) | undefined;
+			if (host && continuity) {
+				if (fromExtension || this.sessionManager.getLeafId() !== leaf)
+					throw new Error("CONTINUITY_STALE: unvalidated compaction override or changed history");
+				const candidate = await this._buildContinuityCandidate(
+					host,
+					continuity,
+					model,
+					customInstructions,
+					this._compactionAbortController.signal,
+					"manual",
+				);
+				({ summary, usage, details, assertCurrent: checkCandidate } = candidate);
+				({ firstKeptEntryId, tokensBefore } = continuity);
+			} else if (extensionCompaction) {
 				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
@@ -3073,7 +3246,7 @@ export class AgentSession {
 			} else {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
-					preparation,
+					preparation!,
 					model,
 					customInstructions,
 					this._compactionAbortController.signal,
@@ -3090,13 +3263,21 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			checkCandidate?.();
+			const compactionId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+			);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
+			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.id === compactionId) as
 				| CompactionEntry
 				| undefined;
 
@@ -3112,7 +3293,7 @@ export class AgentSession {
 
 			const compactionResult: CompactionResult = {
 				summary,
-				firstKeptEntryId,
+				firstKeptEntryId: firstKeptEntryId ?? compactionId,
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
@@ -3365,8 +3546,11 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
+			const leaf = this.sessionManager.getLeafId();
+			const host = this._continuityHost;
+			const continuity = host && prepareContinuity(pathEntries);
 			const preparation = prepareCompaction(pathEntries, settings);
-			if (!preparation) {
+			if (host ? !continuity : !preparation) {
 				return false;
 			}
 
@@ -3378,7 +3562,7 @@ export class AgentSession {
 
 			let extensionCompaction: CompactionResult | undefined;
 
-			if (this._extensionRunner.hasHandlers("session_before_compact")) {
+			if (preparation && this._extensionRunner.hasHandlers("session_before_compact")) {
 				const extensionResult = (await this._extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
@@ -3402,12 +3586,26 @@ export class AgentSession {
 			abortController.signal.throwIfAborted();
 
 			let summary: string;
-			let firstKeptEntryId: string;
+			let firstKeptEntryId: string | null;
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
 
-			if (extensionCompaction) {
+			let checkCandidate: (() => void) | undefined;
+			if (host && continuity) {
+				if (fromExtension || this.sessionManager.getLeafId() !== leaf)
+					throw new Error("CONTINUITY_STALE: unvalidated compaction override or changed history");
+				const candidate = await this._buildContinuityCandidate(
+					host,
+					continuity,
+					model,
+					undefined,
+					abortController.signal,
+					reason,
+				);
+				({ summary, usage, details, assertCurrent: checkCandidate } = candidate);
+				({ firstKeptEntryId, tokensBefore } = continuity);
+			} else if (extensionCompaction) {
 				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
@@ -3417,7 +3615,7 @@ export class AgentSession {
 			} else {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
-					preparation,
+					preparation!,
 					model,
 					undefined,
 					abortController.signal,
@@ -3431,13 +3629,21 @@ export class AgentSession {
 			}
 			abortController.signal.throwIfAborted();
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			checkCandidate?.();
+			const compactionId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+			);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
+			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.id === compactionId) as
 				| CompactionEntry
 				| undefined;
 
@@ -3453,7 +3659,7 @@ export class AgentSession {
 
 			const result: CompactionResult = {
 				summary,
-				firstKeptEntryId,
+				firstKeptEntryId: firstKeptEntryId ?? compactionId,
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,

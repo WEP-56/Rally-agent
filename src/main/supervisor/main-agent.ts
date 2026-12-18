@@ -1,9 +1,11 @@
 // Main-agent session: Pi session under ~/.rally/agent/main with read-only tools, mirrored into the
 // Rally chat via the event log. Only the main process touches this class (docs 01 section 4).
 
+import type { AgentMessage } from "@rally/agent-core";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	type ContinuityCompactionHost,
 	SessionManager,
 	type ToolDefinition,
 } from "@rally/coding-agent";
@@ -34,11 +36,12 @@ import { recentChatContext } from "./task-context.ts";
 import { compactDeleteRelay, repairDeleteGateContext } from "./delete-gate.ts";
 import { clipText, saveDetails } from "./payload-budget.ts";
 import { atomicWrite } from "../memory-store.ts";
+import { captureToolEvidence, chatEvidence } from "./record-evidence.ts";
 import { ImReplyNotSent } from "../im-reply.ts";
 
 /** Tools the main agent may call: read-only file access only (docs 02 section 2). */
 const MAIN_TOOLS = ["read", "grep", "find", "ls"];
-const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
+const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "record_read", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
 const NEW_CONVERSATION_COMPACTIONS = 4;
 const REPLY_TIMEOUT_MS = 30_000;
 const REPLY_UNKNOWN = "无法确认回复是否送达；请核对原聊天。Rally 不会重发这条回复。";
@@ -49,6 +52,7 @@ export interface MainAgentOptions {
 	toolProviders?: ToolProviderStore;
 	models: ModelStore;
 	customTools?: ToolDefinition[];
+	continuity?: ContinuityCompactionHost;
 	workspace?(): WorkspaceState;
 	memory?(): string;
 	identity?(): string;
@@ -107,6 +111,7 @@ export class MainAgent {
 	private readonly emit: (event: ChatEvent) => void;
 	private readonly customTools: ToolDefinition[];
 	private readonly models: ModelStore;
+	private readonly continuity?: ContinuityCompactionHost;
 	private readonly resources?: () => ResourceStore;
 	private imageAttempt?: { messageId: string; toolCallId: string; request: string; canCorrect: boolean };
 	private readonly workspace?: () => WorkspaceState;
@@ -142,6 +147,7 @@ export class MainAgent {
 			active: () => !this.disposed && this.canRun(), publish: (id, refs) => this.publish(id, refs),
 		}, (message, id, request) => this.claimImageRequest(message, id, request)));
 		this.models = options.models;
+		this.continuity = options.continuity;
 		this.resources = options.resources;
 		this.workspace = options.workspace;
 		this.memory = options.memory;
@@ -179,6 +185,7 @@ export class MainAgent {
 		const result = searchChat(this.history().filter(line => line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled"), params);
 		return { ...result, messages: result.messages.map(message => ({ ...message,
 			quotable: this.quote({ id: message.id }) !== null,
+			...(params.id ? chatEvidence(this.events, message.id, true) : {}),
 			...(Buffer.byteLength(message.text, "utf8") > 16 * 1024 ? {
 				text: clipText(message.text, 3000), truncated: true,
 				detailsFile: saveDetails(join(this.paths.stateDir, "chat-details"), message.text, "txt"),
@@ -689,12 +696,13 @@ export class MainAgent {
 			this.compactions = compactions;
 			candidate = undefined;
 			const transform = session.agent.transformContext;
-			session.agent.transformContext = async (messages, signal) => {
-				// Only pending relays in this projection can be acknowledged by the
-				// corresponding successful assistant response. Compaction can replace it.
-				this.selectedRelayIds = [];
-				for (const message of messages) if (message.role === "custom" && message.customType === "rally-relay") {
-					for (const id of relayIds(message.details)) if (this.queuedRelays.has(id)) this.attemptedRelayIds.add(id);
+			const assemble = async (messages: AgentMessage[], signal?: AbortSignal, preview = false) => {
+				// A rejected checkpoint preview must not change relay accounting or replace live detail files.
+				if (!preview) {
+					this.selectedRelayIds = [];
+					for (const message of messages) if (message.role === "custom" && message.customType === "rally-relay") {
+						for (const id of relayIds(message.details)) if (this.queuedRelays.has(id)) this.attemptedRelayIds.add(id);
+					}
 				}
 				let context = transform ? await transform(messages, signal) : messages;
 				const schedules = this.scheduleState?.();
@@ -724,7 +732,7 @@ export class MainAgent {
 					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
 					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-memory", display: false, timestamp: Date.now(), content: memory }, ...context.slice(index)];
 				}
-				this.selectedRelayIds = [...new Set(context.flatMap(message =>
+				if (!preview) this.selectedRelayIds = [...new Set(context.flatMap(message =>
 					message.role === "custom" && message.customType === "rally-relay" ? relayIds(message.details).filter(id => this.queuedRelays.has(id)) : []))];
 				const workspace = this.workspace?.();
 				if (workspace) {
@@ -740,14 +748,21 @@ export class MainAgent {
 					// These are replaceable host snapshots, not historical evidence. Keep
 					// one current file per section rather than a new file for every clock tick.
 					const directory = join(this.paths.stateDir, "context-details");
-					mkdirSync(directory, { recursive: true, mode: 0o700 });
 					const path = join(directory, `${message.customType}.txt`);
-					atomicWrite(path, message.content);
+					if (!preview) {
+						mkdirSync(directory, { recursive: true, mode: 0o700 });
+						atomicWrite(path, message.content);
+					}
 					const content = `${message.customType}: full snapshot omitted to fit this model. Current snapshot file: ${JSON.stringify(path)} (refreshed each request). Read/grep in bounded sections when needed. Omission is not evidence of absence or authorization.`;
 					total += Buffer.byteLength(content) - Buffer.byteLength(message.content);
 					return { ...message, content };
 				});
 			};
+			session.agent.transformContext = (messages, signal) => assemble(messages, signal);
+			if (this.continuity) session.setContinuityCompaction({ ...this.continuity,
+				budget: this.continuity.budget ?? session.settingsManager.getContinuityCompactionBudget(),
+				previewContext: (messages, signal) => assemble(messages, signal, true),
+			});
 			this.unsubscribe = session.subscribe((event) => this.handle(event));
 			this.notice = modelFallbackMessage ?? null;
 			this.busy = session.isStreaming;
@@ -872,7 +887,7 @@ export class MainAgent {
 				const line = this.toolLines.get(event.toolCallId);
 				const call = line?.toolCalls?.find((item) => item.id === event.toolCallId);
 				if (line && call) {
-					Object.assign(call, { status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result) });
+					Object.assign(call, { status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result), evidence: event.toolName === "record_read" ? undefined : captureToolEvidence(this.events, event.result) });
 					this.logLine(line); this.emit({ type: "message", message: clone(line) });
 				}
 				this.toolLines.delete(event.toolCallId);

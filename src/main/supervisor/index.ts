@@ -23,8 +23,10 @@ import { recoverResourceReferences } from "./resource-lifecycle.ts";
 import { MemoryStore } from "../memory-store.ts";
 import { CoachStore } from "../coach-store.ts";
 import { Coach } from "./coach.ts";
+import { contextContinuity } from "./context-coach.ts";
 import { createMemoryTools } from "./memory-tools.ts";
 import { createChatSearchTool } from "./chat-search.ts";
+import { createRecordReadTool } from "./record-evidence.ts";
 import { rallyState } from "./rally-state.ts";
 import { CapabilityCatalog } from "./capability-catalog.ts";
 import { createRouterReadTools } from "./router-tools.ts";
@@ -207,10 +209,13 @@ export class Supervisor {
 				toolProviders: this.toolProviders,
 				segmentBytes: options.mainSegmentBytes,
 				segmentCompactions: options.mainSegmentCompactions,
+				continuity: contextContinuity({ models: this.models, events: this.events, tasks: this.store,
+					cwd: paths.mainCwd, agentDir: paths.agentDir, canRun: () => !this.disposed && this.inactivity.canRun(),
+					selected: () => this.coachSettings.state().enabled ? this.coachSettings.state().model : null }),
 				taskState: () => rallyState(this.store, this.workers.streamingCount(), this.scheduler.limit, this.autoApprove),
 				scheduleState: () => this.schedules.context(),
 				capabilities,
-				customTools: [createCredentialListTool(this.websiteAccounts), createCredentialRequestTool(this.websiteAccounts, this.store), ...createScheduleTools(() => this.schedules, ref => this.main.quote(ref), { recentTurns: count => this.main.recentContext(count), memory: file => this.memory.read(file) }, () => this.main.recentQuoteIds()), createChatSearchTool((params) => this.main.search(params)), ...createMemoryTools(this.memory, () => !this.disposed), ...createRouterReadTools(() => this.workspace.base(), this.processes, () => catalog.skillPaths), createGitInspectTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGitRunner(this.processes)), createGithubReadTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGithubRunner(this.processes)), createFetchPageTool(this.network), ...createWorldTools(this.network), createWebSearchTool(this.toolProviders), ...createMainTaskTools(this.host()), ...createGateTools(this.gates, this.store)],
+				customTools: [createRecordReadTool(this.events, this.store), createCredentialListTool(this.websiteAccounts), createCredentialRequestTool(this.websiteAccounts, this.store), ...createScheduleTools(() => this.schedules, ref => this.main.quote(ref), { recentTurns: count => this.main.recentContext(count), memory: file => this.memory.read(file) }, () => this.main.recentQuoteIds()), createChatSearchTool((params) => this.main.search(params)), ...createMemoryTools(this.memory, () => !this.disposed), ...createRouterReadTools(() => this.workspace.base(), this.processes, () => catalog.skillPaths), createGitInspectTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGitRunner(this.processes)), createGithubReadTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGithubRunner(this.processes)), createFetchPageTool(this.network), ...createWorldTools(this.network), createWebSearchTool(this.toolProviders), ...createMainTaskTools(this.host()), ...createGateTools(this.gates, this.store)],
 				memory: () => this.memory.context(),
 				identity: () => this.identity.context(),
 				workspace: () => this.workspace.state(),

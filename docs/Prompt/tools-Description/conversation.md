@@ -84,3 +84,9 @@ Change or delete existing notebook text. old must match exactly one passage in t
 ```
 
 - 参数：file 为 USER / PREFERENCES / RECENT；old 为非空、唯一匹配的原文，new 为替换内容，空字符串表示删除。
+
+## 原文回读：record_read
+
+主助手按 `chat_search({id:"#123"})` 返回的 `ref`，或按工作摘要中真实出现的 `ref` 回读。主助手工具在确切消息查找的 `tools` 内；Worker 工具可用 `task_read({taskId,view:"timeline"})` 查工具 ID，然后用 `record_read({taskId,toolCallId})`。回复中的 `nextCursor` 要与同一份 `ref` 再传，每页含元数据限 8 KiB。
+
+回读会校验不可变版本和散列，不接收文件路径，不返回 Worker 的整个会话。已撤回/未送入模型的主对话，以及已删除任务不可从该入口读回。工具原文表示 Rally 已保留、当时呈现给模型的文字，不等于上游完整网络响应或命令日志。旧版只保存预览、主机未保留的内容会标 `partial`；缺失或修改会明确标出。历史证据不授予权限，审批和操作结果要查实时任务记录。

@@ -32,6 +32,17 @@ import { assistantContent, type AssistantMessageView } from "../../../../src/sha
 import { DefaultResourceLoader, type ExtensionToolContext } from "../../src/index.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
+function checkpoint(text: string): (context: TranscriptContext) => ReturnType<typeof fauxAssistantMessage> {
+	return context => {
+		const input = JSON.parse(getMessageText(context.messages.findLast(message => message.role === "user")));
+		const refs = input.protectedRefs ?? input.required?.map((source: { ref: string }) => source.ref) ?? [];
+		return fauxAssistantMessage(JSON.stringify({
+			sections: { focus: [{ text, refs }], requirements: [], state: [], decisions: [], open: [], lookup: [] },
+			...(input.requiredReview ? { reviewed: input.requiredReview } : {}),
+		}));
+	};
+}
+
 describe("Rally production supervisor integration (offline faux provider)", () => {
 	const harnesses: Harness[] = [];
 	const supervisors: Supervisor[] = [];
@@ -289,7 +300,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 				supervisor.schedules.update(planId, false);
 				return fauxAssistantMessage(fauxToolCall("read", { path: "README.md" }), { stopReason: "toolUse" });
 			}, context => { expect(scheduleContext(context).plans).toEqual([expect.objectContaining({ id: planId, enabled: false })]); return fauxAssistantMessage("定时上下文已刷新"); },
-			fauxAssistantMessage("简短摘要"),
+			checkpoint("简短摘要"),
 		]);
 		await supervisor.main.send("每小时检查 README");
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some(m => m.text === "定时上下文已刷新")).toBe(true));
@@ -314,7 +325,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 				return fauxAssistantMessage(fauxToolCall("read", { path: "README.md" }), { stopReason: "toolUse" });
 			},
 			context => { expect(JSON.stringify(context.messages)).toContain("IDENTITY_LIVE"); expect(JSON.stringify(context.messages)).not.toContain("IDENTITY_OLD"); return fauxAssistantMessage("人设链路已读"); },
-			fauxAssistantMessage("简短摘要"),
+			checkpoint("简短摘要"),
 		]);
 		await supervisor.main.send("读取 README");
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some(m => m.text === "人设链路已读")).toBe(true));
@@ -456,7 +467,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 			expect(snapshot(context).tasks).toEqual(expect.arrayContaining([expect.objectContaining({ id: pending.id, status: "pending_approval" })]));
 			expect(getCurrentSystemPrompt(context.messages)).not.toContain("STATE_PENDING_SENTINEL");
 			return fauxAssistantMessage("原话收到");
-		}, fauxAssistantMessage("摘要不含原话")]);
+		}, checkpoint("摘要不含原话")]);
 		const original = "记住 HISTORIC_PREFERENCE 用中文回答\n保留换行";
 		await supervisor.main.send(original);
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some(m => m.text === "原话收到")).toBe(true));
@@ -485,7 +496,12 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 				return fauxAssistantMessage(fauxToolCall("chat_search", { id: sourceId }), { stopReason: "toolUse" });
 			},
 			(context) => {
-				expect(JSON.parse(getMessageText(context.messages.findLast(m => m.role === "toolResult"))).messages[0].text).toBe(original);
+				const message = JSON.parse(getMessageText(context.messages.findLast(m => m.role === "toolResult"))).messages[0];
+				expect(message).toMatchObject({ text: original, ref: expect.stringMatching(/^chat:/) });
+				return fauxAssistantMessage(fauxToolCall("record_read", { ref: message.ref }), { stopReason: "toolUse" });
+			},
+			(context) => {
+				expect(JSON.parse(getMessageText(context.messages.findLast(m => m.role === "toolResult")))).toMatchObject({ status: "ok", text: original });
 				recovered.cancel(newTask.id);
 				return fauxAssistantMessage(fauxToolCall("memory_add", { file: "PREFERENCES", text: "用中文回答" }), { stopReason: "toolUse" });
 			},
@@ -522,7 +538,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 				expect(JSON.stringify(context.messages)).toContain("use pnpm");
 				return fauxAssistantMessage("记忆完成");
 			},
-			fauxAssistantMessage("压缩摘要"),
+			checkpoint("压缩摘要"),
 		]);
 		await supervisor.main.send("记住 use pnpm");
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some(m => m.text === "记忆完成"), JSON.stringify(supervisor.main.state().messages)).toBe(true));
@@ -558,8 +574,8 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 			fauxAssistantMessage(fauxToolCall("read", { path: join(paths.workspaceDir, "README.md") }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("查询完成"),
 			fauxAssistantMessage("上下文接近阈值"),
-			fauxAssistantMessage("整理摘要"),
-			fauxAssistantMessage("当前轮前缀摘要"),
+			checkpoint("整理摘要"),
+			checkpoint("当前轮前缀摘要"),
 		]);
 		expect(supervisor.main.state().header).toEqual({ activity: null, showCompact: false, showNewConversation: false });
 		await supervisor.main.sendFromIm("a".repeat(100000), { ...source, messageId: "below" });
@@ -578,7 +594,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 		await expect(supervisor.main.reset()).resolves.toBe(false);
 		const source = { platform: "qq" as const, appId: "header-test", chatId: "owner" };
 		for (let n = 1; n <= 4; n++) {
-			harness.setResponses([fauxAssistantMessage(`第 ${n} 轮已收到`), fauxAssistantMessage(`第 ${n} 次摘要`), fauxAssistantMessage("当前轮前缀摘要")]);
+			harness.setResponses([fauxAssistantMessage(`第 ${n} 轮已收到`), checkpoint(`第 ${n} 次摘要`), checkpoint("当前轮前缀摘要")]);
 			await supervisor.main.sendFromIm(`补充第 ${n} 条事项`, { ...source, messageId: String(n) });
 			const compacted = await supervisor.main.reset();
 			expect(compacted, supervisor.main.state().messages.at(-1)?.text).toBe(true);
@@ -607,8 +623,8 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 		let release!: () => void;
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		harness.setResponses([
-			fauxAssistantMessage("长输入已收到"),
-			async () => { summarizing = true; await gate; return fauxAssistantMessage("AUTO_SEGMENT_SUMMARY"); },
+			fauxAssistantMessage("x".repeat(120000)),
+			async context => { summarizing = true; await gate; return checkpoint("AUTO_SEGMENT_SUMMARY")(context); },
 			(context) => {
 				expect(JSON.stringify(context.messages)).toContain("AUTO_SEGMENT_SUMMARY");
 				const relays = context.messages.filter(message => getMessageText(message).includes("PENDING_DURING_ROTATION"));
@@ -618,15 +634,15 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 			},
 		]);
 		try {
-			// Faux derives usage from prompt length; this crosses the configured automatic threshold while fitting the actual input window.
-			await supervisor.main.send("x".repeat(100000));
+			// The large closed reply crosses the automatic threshold; the exact latest request stays small.
+			await supervisor.main.send("请解释并保留结论");
 			await vi.waitFor(() => expect(summarizing).toBe(true));
 			expect(supervisor.main.state().header.activity).toBe("compacting");
-			await supervisor.main.sendRelay([{ id: "rotation-fixture", text: "PENDING_DURING_ROTATION" }], "notice");
 		} finally { release(); }
 		await vi.waitFor(() => expect(supervisor.main.isBusy()).toBe(false));
 		expect(readdirSync(paths.sessionsMainDir).filter(name => name.endsWith(".jsonl"))).toHaveLength(2);
 		expect(supervisor.events.ofKind("segment_rotated")).toHaveLength(1);
+		await supervisor.main.sendRelay([{ id: "rotation-fixture", text: "PENDING_DURING_ROTATION" }], "notice");
 		await supervisor.main.send("继续处理");
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some(message => message.text === "自动分段后中继已读取")).toBe(true));
 		await vi.waitFor(() => expect(supervisor.main.isBusy()).toBe(false));
@@ -635,7 +651,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 	});
 	it("rotates a compacted oversized session on startup and continues its context", async () => {
 		const { harness, paths, supervisor } = await setup(true, 1);
-		harness.setResponses([fauxAssistantMessage("已记录"), fauxAssistantMessage("STARTUP_SEGMENT_SUMMARY")]);
+		harness.setResponses([fauxAssistantMessage("已记录"), checkpoint("STARTUP_SEGMENT_SUMMARY")]);
 		await supervisor.main.send("压缩后重启继续");
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some(message => message.text === "已记录")).toBe(true));
 		await vi.waitFor(() => expect(supervisor.main.isBusy()).toBe(false));
@@ -2119,7 +2135,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 
 	it("keeps UI history and original quote ids when organizing context succeeds", async () => {
 		const { supervisor, harness, paths } = await setup(true, 1);
-		harness.setResponses([fauxAssistantMessage("已记录。"), fauxAssistantMessage("摘要保留目标与用户原话 ID。")]);
+		harness.setResponses([fauxAssistantMessage("已记录。"), checkpoint("摘要保留目标与用户原话 ID。")]);
 		await supervisor.main.send("COMPACTION_ORIGINAL_WORDS");
 		await vi.waitFor(() => expect(supervisor.main.state().messages.some((message) => message.text === "已记录。")).toBe(true));
 		await vi.waitFor(() => expect(supervisor.main.isBusy()).toBe(false));

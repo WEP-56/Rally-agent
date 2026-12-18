@@ -17,10 +17,10 @@ describe("coach production sessions with offline provider", () => {
     for (const harness of new Set(sessions.map(session => session.harness))) harness.cleanup();
     vi.restoreAllMocks();
   });
-  async function setup() {
+  async function setup(maxTokens?: number) {
     let now = new Date(2026, 11, 2, 2, 0, 0).getTime();
     vi.spyOn(Date, "now").mockImplementation(() => now);
-    const harness = await createHarness({ provider: "coach-test", models: [{ id: "coach" }] });
+    const harness = await createHarness({ provider: "coach-test", models: [{ id: "coach", maxTokens }] });
     const paths = resolveRallyPaths(join(harness.tempDir, "home")); ensureRallyDirs(paths);
     writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
     const open = async () => {
@@ -41,6 +41,53 @@ describe("coach production sessions with offline provider", () => {
     supervisor.coachSettings.update({ enabled: true, model: { provider: "coach-test", model: "coach", thinkingLevel: "off" }, ideasPerDay: 0 });
     return { supervisor, harness, paths, now, open, advance: (ms: number) => { now += ms; } };
   }
+  it("rebuilds the Router from raw multi-day evidence without invoking the memory coach or tools", async () => {
+    const { supervisor, harness, paths, advance } = await setup(2048);
+    // Start with a real message saved before the daily memory coach's window.
+    advance(48 * 60 * 60_000);
+    const originalText = "我在做 Rally，想看看界面还能怎样改善";
+    const latest = "更正：不要发群，只写草稿";
+    let rebuilds = 0;
+    for (let round = 1; round <= 4; round++) {
+      harness.setResponses([
+        fauxAssistantMessage(`收到第 ${round} 轮修订`),
+        context => {
+          const input = JSON.parse(getMessageText(context.messages.findLast(message => message.role === "user")));
+          const refs = input.protectedRefs ?? input.required.map((source: {ref: string}) => source.ref);
+          if (input.requiredReview) {
+            rebuilds++;
+            expect(getCurrentTools(context.messages)).toEqual([]);
+            expect(input.evidence.some((item: {text: string}) => item.text === originalText)).toBe(true);
+            expect(input.evidence.some((item: {text: string}) => item.text === latest)).toBe(true);
+            expect(getMessageText(context.messages.findLast(message => message.role === "user"))).not.toContain("OUTDATED_ROUND_SENTINEL");
+            expect(input.coveredSince).toBe(0);
+            expect(input.summaryBudget).toBeLessThan(2048);
+          }
+          return fauxAssistantMessage(JSON.stringify({
+            sections: { focus: [{ text: input.requiredReview ? "已回源：只保留草稿，不发群" : "OUTDATED_ROUND_SENTINEL", refs }],
+              requirements: [], state: [], decisions: [], open: [], lookup: [] },
+            ...(input.requiredReview ? { reviewed: input.requiredReview } : {}),
+          }));
+        },
+      ]);
+      await supervisor.main.send(round === 4 ? latest : `补充要求 ${round}`);
+      await vi.waitFor(() => {
+        expect(supervisor.main.state().messages.some(line => line.text === `收到第 ${round} 轮修订`)).toBe(true);
+        expect(supervisor.main.isBusy()).toBe(false);
+        expect(supervisor.main.canReceiveRelay()).toBe(true);
+      });
+      expect(await supervisor.main.reset(), supervisor.main.state().messages.at(-1)?.text).toBe(true);
+    }
+    expect(rebuilds).toBe(1);
+    expect(supervisor.events.ofKind("coach_run")).toHaveLength(0);
+    expect(supervisor.store.list()).toEqual([]);
+    const entries = readdirSync(paths.sessionsMainDir).filter(name => name.endsWith(".jsonl"))
+      .flatMap(name => readFileSync(join(paths.sessionsMainDir, name), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+    expect(entries.filter(entry => entry.type === "compaction").at(-1)).toMatchObject({
+      summary: expect.stringContaining("已回源：只保留草稿，不发群"),
+      details: {continuity: {depth: 0, total: 4, verifiedThrough: expect.any(Number)}},
+    });
+  });
   it("persists validated settings", async () => {
     const { paths, supervisor } = await setup();
     expect(new CoachStore(paths.home).state().enabled).toBe(true);
