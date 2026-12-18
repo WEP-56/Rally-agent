@@ -1058,6 +1058,10 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 		await supervisor.workers.abort(task.id);
 		expect(task.gates).toHaveLength(1);
 		expect(task.gates![0].decision).toMatchObject({ value: "allow", actor: "main", basis: [quoteId] });
+		const op = supervisor.store.operations.list(task.id).filter(op => op.tool === "mcp__fixture__echo");
+		expect(op).toHaveLength(1);
+		expect(op[0]).toMatchObject({id:task.gates![0].toolCallId, state:"succeeded"});
+		if (exposure === "codemode") expect(op[0].id).toMatch(/\/\d+$/);
 		expect(JSON.parse(readFileSync(`${callsFile}.args.json`, "utf8"))).toEqual(args);
 		expect(readFileSync(callsFile, "utf8")).toBe("called\n");
 		expect(readFileSync(paths.auditFile, "utf8")).toContain('"kind":"gate"');
@@ -1582,6 +1586,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 	it("persists successful file access, failed shell attempts and final worker usage with paged reads", async () => {
 		const { supervisor, harness, paths } = await setup();
 		const task = createTask(supervisor);
+		const shell = process.platform === "win32" ? "powershell" : "bash";
 		mkdirSync(task.outputDir, { recursive: true });
 		const output = join(task.outputDir, "observed.md");
 		const calls = [
@@ -1593,7 +1598,7 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 			fauxToolCall("write", { path: output, content: "before" }),
 			fauxToolCall("edit", { path: output, edits: [{ oldText: "before", newText: "after" }] }),
 			fauxToolCall("edit", { path: output, edits: [{ oldText: "missing text", newText: "bad" }] }),
-			fauxToolCall("powershell", { command: "Write-Output 'observed shell'; exit 3" }),
+			fauxToolCall(shell, { command: process.platform === "win32" ? "Write-Output 'observed shell'; exit 3" : "echo 'observed shell'; exit 3" }),
 		];
 		harness.setResponses([
 			...calls.map((call) => fauxAssistantMessage(call, { stopReason: "toolUse" })),
@@ -1614,9 +1619,9 @@ describe("Rally production supervisor integration (offline faux provider)", () =
 			["find", "fs_read", task.cwd, undefined],
 			["write", "fs_write", output, true],
 			["edit", "fs_write", output, false],
-			["powershell", "shell", task.cwd, undefined],
+			[shell, "shell", task.cwd, undefined],
 		]);
-		expect(supervisor.store.timeline(task.id).find((entry) => entry.name === "powershell")?.status).toBe("error");
+		expect(supervisor.store.timeline(task.id).find((entry) => entry.name === shell)?.status).toBe("error");
 		expect(task.changedFiles).toEqual([output]);
 		expect(readFileSync(output, "utf8")).toBe("after");
 		expect(task.usage.toolCalls).toBe(10);

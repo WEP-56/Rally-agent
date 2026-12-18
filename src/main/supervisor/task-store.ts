@@ -27,6 +27,8 @@ import type { ServiceRecord } from "../../shared/services.ts";
 import type { EventKind, EventLog, LoggedEvent } from "./event-log.ts";
 import type { AuditLog } from "./audit.ts";
 
+import { WorkerOperations, type WorkerOperation } from "./worker-operations.ts";
+
 export interface CreateTaskInput {
 	schedule?: Task["schedule"];
 	title: string;
@@ -47,7 +49,12 @@ export interface ScopeWarning {
 	paths: string[];
 }
 
+export function verificationSummary(ops: readonly WorkerOperation[]): string {
+	return "操作结果未知，已暂停，不会自动重放。请核对收件箱、订单或文件等实际结果：" + ops.slice(0, 6).map(op => op.tool + " (" + op.id + ")").join("、");
+}
+
 export class TaskStore {
+	readonly operations: WorkerOperations;
 	private readonly tasks = new Map<string, Task>();
 	private readonly workspaceDir: string | (() => string);
 	private readonly events: EventLog;
@@ -67,6 +74,7 @@ export class TaskStore {
 
 	constructor(events: EventLog, workspaceDir: string | (() => string), onChange: (task: Task, kind: string) => void, audit?: AuditLog, recovery?: readonly LoggedEvent[]) {
 		this.events = events;
+		this.operations = new WorkerOperations(events);
 		this.audit = audit;
 		this.workspaceDir = workspaceDir;
 		this.onChange = onChange;
@@ -121,7 +129,7 @@ export class TaskStore {
 	}
 	private erase(taskId: string): void {
 		this.deleted.add(taskId); this.deleting.delete(taskId);
-		this.tasks.delete(taskId); this.activities.delete(taskId); this.conversations.delete(taskId); this.accesses.delete(taskId);
+		this.operations.forget(taskId); this.tasks.delete(taskId); this.activities.delete(taskId); this.conversations.delete(taskId); this.accesses.delete(taskId);
 		this.accessKeys.delete(taskId); this.changedFileSets.delete(taskId);
 	}
 	private assertNotDeleting(taskId: string): void {
@@ -343,6 +351,10 @@ export class TaskStore {
 		this.assertNotDeleting(taskId);
 		const task = this.require(taskId);
 		const last = task.runs.at(-1);
+		if (last?.endedAt !== undefined) {
+			const unknown = this.operations.reconcile(task);
+			if (unknown.length) throw new TaskError("RESULT_UNKNOWN", verificationSummary(unknown) + "。核实后如需新的操作，请用新的明确授权创建任务。");
+		}
 		if (!task.ended && last?.endReason !== "interrupted" && last?.lastReport?.state !== "blocked") throw new TaskError("NOT_ENDED", "任务尚未结束，请用 task_steer");
 		if (last && !last.endedAt) this.endRun(task, last, "blocked");
 		task.ended = undefined;
@@ -394,6 +406,7 @@ export class TaskStore {
 		const updatedAt = Date.now();
 		this.events.append(kind, { task: { ...task, jobs, updatedAt }, jobId: job.id, runId: job.runId });
 		task.jobs = jobs; task.updatedAt = updatedAt;
+		if (kind === "job_exited") this.operations.settleJob(task, job.id);
 		this.onChange(task, kind);
 	}
 
@@ -474,6 +487,10 @@ export class TaskStore {
 
 	startRun(taskId: string, trigger: TaskRun["trigger"], model: string): TaskRun {
 		const task = this.require(taskId);
+		if (task.runs.length) {
+			const uncertain = this.operations.reconcile(task);
+			if (uncertain.length) throw new TaskError("RESULT_UNKNOWN", verificationSummary(uncertain));
+		}
 		const run: TaskRun = {
 			id: `${task.id}-R${task.runs.length + 1}`,
 			n: task.runs.length + 1,
@@ -555,11 +572,28 @@ export class TaskStore {
 		this.endRun(task, run, reason);
 	}
 
+	/** Stop only this run. The task stays open, so its schedule cannot dispatch another occurrence. */
+	pauseForVerification(task: Task, run: TaskRun, reason: string): void {
+		if (task.ended || run.endedAt !== undefined) return;
+		run.lastReport = { state: "blocked", at: Date.now(), summary: reason };
+		run.recoveryFence = true;
+		this.endRun(task, run, "interrupted");
+		this.onChange(task, "run_ended");
+	}
+
+	/** Never wake an inactivity-paused task with a lost receipt. */
+	recoverWorker(task: Task, run: TaskRun): void {
+		const unresolved = this.operations.reconcile(task);
+		if (unresolved.length) this.pauseForVerification(task, run, verificationSummary(unresolved));
+		else if (run.inactivityPausedAt === undefined) this.endRunInterrupted(task.id, "interrupted");
+	}
+
 	setInactivityPause(taskId: string, at: number | undefined): void {
 		const task = this.require(taskId);
 		const run = task.runs.find(item => !item.endedAt);
 		if (!run || task.ended || run.inactivityPausedAt === at) return;
 		run.inactivityPausedAt = at;
+		if (at !== undefined) run.recoveryFence = true;
 		this.commit(task, "task_updated", { runId: run.id, inactivityPausedAt: at });
 	}
 
@@ -714,6 +748,9 @@ export class TaskStore {
 		for (const event of records) {
 			const taskId = typeof event.data.taskId === "string" ? event.data.taskId : (event.data.task as Task | undefined)?.id;
 			if (taskId && this.deleted.has(taskId)) continue;
+			if (event.kind === "worker_operation" && taskId && event.data.op) {
+				this.operations.restore(taskId, event.data.op as WorkerOperation); continue;
+			}
 			if (event.kind === "task_files_changed" && taskId && Array.isArray(event.data.files)) {
 				const files = changedFiles.get(taskId) ?? new Set<string>();
 				for (const file of event.data.files) if (typeof file === "string") files.add(file);

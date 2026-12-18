@@ -104,6 +104,9 @@ function retain(records: Map<string, LoggedEvent>, key: string, event: LoggedEve
 /** Mirror TaskStore replay precedence. Each retained record contains the complete latest value. */
 function projectionKey(event: LoggedEvent): string | undefined {
 	const { data, kind } = event;
+	if (kind === "worker_operation" && typeof data.taskId === "string" && data.op) {
+		const op = data.op as { runId: string; id: string }; return JSON.stringify(["op", data.taskId, op.runId, op.id]);
+	}
 	if (kind === "task_deleted" && typeof data.taskId === "string") return JSON.stringify(["task", data.taskId]);
 	if (kind === "task_files_changed" && typeof data.taskId === "string") return JSON.stringify(["files", data.taskId, event.seq]);
 	if (kind === "access_recorded" && typeof data.taskId === "string" && data.access) {

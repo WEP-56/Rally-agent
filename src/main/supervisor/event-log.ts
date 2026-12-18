@@ -28,6 +28,7 @@ export type EventKind =
 	| "run_started"
 	| "run_ended"
 	| "run_stall_retry"
+	| "worker_operation"
 	| "task_input"
 	| "input_delivered"
 	| "input_read"

@@ -34,11 +34,15 @@ import { recentChatContext } from "./task-context.ts";
 import { compactDeleteRelay, repairDeleteGateContext } from "./delete-gate.ts";
 import { clipText, saveDetails } from "./payload-budget.ts";
 import { atomicWrite } from "../memory-store.ts";
+import { ImReplyNotSent } from "../im-reply.ts";
 
 /** Tools the main agent may call: read-only file access only (docs 02 section 2). */
 const MAIN_TOOLS = ["read", "grep", "find", "ls"];
 const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
 const NEW_CONVERSATION_COMPACTIONS = 4;
+const REPLY_TIMEOUT_MS = 30_000;
+const REPLY_UNKNOWN = "无法确认回复是否送达；请核对原聊天。Rally 不会重发这条回复。";
+const TURN_INTERRUPTED = "无法确认原任务是否已执行，请核对已有进展。跳过后可发送新指令，Rally 不会重跑原任务。";
 
 export interface MainAgentOptions {
 	resources?(): ResourceStore;
@@ -58,7 +62,7 @@ export interface MainAgentOptions {
 	beforeUserInput?(): Promise<void>;
 	canRun?(): boolean;
 	inactivity?(): ChatState["inactivity"];
-	onSettled?(aborted: boolean): void;
+	onSettled?(aborted: boolean, failedRelayIds?: readonly string[]): void;
 	onRelayRead?(ids: string[]): void;
 	onAvailable?(): void;
 	canReply?(source: ImSource): boolean;
@@ -113,7 +117,7 @@ export class MainAgent {
 	private readonly capabilities?: () => Promise<string>;
 	private readonly segmentBytes: number;
 	private readonly segmentCompactions: number;
-	private readonly onSettled?: (aborted: boolean) => void;
+	private readonly onSettled?: MainAgentOptions["onSettled"];
 	private readonly onRelayRead?: (ids: string[]) => void;
 	private readonly onAvailable?: () => void;
 	private readonly beforeInput?: () => Promise<void>;
@@ -122,6 +126,8 @@ export class MainAgent {
 	private readonly canRun: () => boolean;
 	private readonly inactivity?: () => ChatState["inactivity"];
 	private readonly queuedRelays = new Set<string>();
+	private selectedRelayIds: string[] = [];
+	private readonly attemptedRelayIds = new Set<string>();
 	private readonly canReply?: MainAgentOptions["canReply"];
 	private readonly reply?: MainAgentOptions["reply"];
 	private readonly toolLines = new Map<string, ChatLine>();
@@ -238,9 +244,10 @@ export class MainAgent {
 		const pending = new Set(session.getPendingCustomMessages().flatMap((message) => message.customType === "rally-relay" ? relayIds(message.details) : []));
 		const fresh = items.filter((item) => !received.has(item.id) && !this.queuedRelays.has(item.id) && !pending.has(item.id));
 		const recovered = items.filter((item) => received.has(item.id));
-		if (mode === "notice" && recovered.length) this.onRelayRead?.(recovered.map((item) => item.id));
+		// Persistence in Pi is not an acknowledgement. Existing notices stay available
+		// for an ordinary user turn without forcing a new model request.
+		for (const item of [...fresh, ...recovered]) this.queuedRelays.add(item.id);
 		if (!fresh.length && (!recovered.length || mode === "notice")) return;
-		for (const item of fresh) this.queuedRelays.add(item.id);
 		const ids = [...fresh, ...(mode === "notice" ? [] : recovered)].map((item) => item.id);
 		const content = [...fresh.map((item) => compactDeleteRelay(item.text, join(this.paths.stateDir, "gate-manifests"))), ...(mode !== "notice" && recovered.length
 			? [`<rally-resume relays="${recovered.map((item) => item.id).join(",")}">Process the relay facts already in history. Their delivery acknowledgement was interrupted; do not repeat completed actions.</rally-resume>`] : [])].join("\n\n");
@@ -382,7 +389,9 @@ export class MainAgent {
 			this.available();
 			this.onAvailable?.();
 		} catch (error) {
-			this.setDelivery(line, { status: "failed", error: String(error) });
+			// The periodic queue check can admit this line while startup hooks await.
+			if (this.disposed || line.delivery?.status !== "queued") return;
+			this.setDelivery(line, { status: "failed", notStarted: true, error: String(error) });
 			this.imWaiters.get(line.id)?.("消息已保存，但处理失败，请在 Rally 中重试。");
 			this.imWaiters.delete(line.id);
 		}
@@ -401,13 +410,14 @@ export class MainAgent {
 		if (!("id" in input) || typeof input.id !== "string") throw Error("缺少消息编号");
 		const line = this.messages.find(item => item.id === input.id && item.role === "user");
 		if (!line?.delivery) throw Error("找不到收件箱消息");
+		const reply = line.delivery.reply;
 		if (input.action === "cancel") {
-			if (line.delivery.reply && ["pending", "failed"].includes(line.delivery.reply.status) && line.delivery.status === "done") {
-				this.setDelivery(line, { ...line.delivery, reply: { ...line.delivery.reply, status: "cancelled", error: undefined } });
+			if (reply?.status === "pending" || (reply?.status === "failed" && reply.notSent)) {
+				this.setDelivery(line, { ...line.delivery, reply: { text: reply.text, status: "cancelled" } });
 				return;
 			}
-			if (!["queued", "failed"].includes(line.delivery.status)) throw Error("消息已开始处理，无法撤回；可停止当前回复");
-			this.setDelivery(line, { status: "cancelled" });
+			if (!["queued", "failed", "interrupted"].includes(line.delivery.status)) throw Error("消息已开始处理，无法撤回；可停止当前回复");
+			this.setDelivery(line, { ...line.delivery, status: "cancelled" });
 			this.imWaiters.get(line.id)?.(null);
 			this.imWaiters.delete(line.id);
 			this.available();
@@ -416,12 +426,15 @@ export class MainAgent {
 		}
 		if (input.action !== "retry") throw Error("无效的收件箱操作");
 		if (!this.canRun()) throw Error(INACTIVITY_MESSAGE);
-		if (line.delivery.status === "done" && line.delivery.reply?.status === "failed") {
-			this.setDelivery(line, { ...line.delivery, reply: { ...line.delivery.reply, status: "pending", error: undefined } });
-		} else {
-			if (line.delivery.status !== "failed") throw Error("只能重试失败的消息");
-			this.setDelivery(line, { status: "queued", retried: true });
+		if (reply?.status === "unknown" || reply?.status === "sending") throw Error(REPLY_UNKNOWN);
+		if (reply?.status === "failed" && reply.notSent) {
+			this.setDelivery(line, { ...line.delivery, reply: { status: "pending", text: reply.text } });
+			await this.flushReplies();
+			return;
 		}
+		if (line.delivery.status === "interrupted") throw Error(TURN_INTERRUPTED);
+		if (reply || line.delivery.status !== "failed" || !line.delivery.notStarted) throw Error("只能重试确认未开始的消息");
+		this.setDelivery(line, { status: "queued", retried: true });
 		this.setInboxPaused(false);
 		await this.start();
 		this.available();
@@ -458,7 +471,7 @@ export class MainAgent {
 					try { await this.beforeUserTurn?.(); }
 					finally { this.preparingInput = false; }
 				}
-				const retry = line.delivery?.retried ? "\n\n<rally-retry>Host notice: the user explicitly retried this interrupted message. Some work may already be complete. Check conversation history and task_read before taking action; continue existing tasks and do not repeat completed actions.</rally-retry>" : "";
+				const retry = line.delivery?.retried ? "\n\n<rally-retry>Host notice: the user retried this message after a local preflight failure. The original turn did not enter the model.</rally-retry>" : "";
 				const content = await attachmentMessage(this.resources?.(), `[User message ${line.id}]\n${line.text}${retry}`, line.attachments ?? [], session.model);
 				if (this.disposed || this.pausing || this.inboxPaused || !this.canRun() || line.delivery?.status !== "queued") return;
 				this.setDelivery(line, { status: "processing" });
@@ -471,11 +484,17 @@ export class MainAgent {
 				this.setDelivery(line, { status: "done", ...(line.source && !awaited ? { reply: { status: "pending" as const, text: reply } } : {}) });
 				this.imWaiters.get(line.id)?.(reply);
 			} catch (error) {
-				if (!this.disposed && !this.pausing && this.canRun()) {
-					this.setDelivery(line, { status: "failed", error: error instanceof Error ? error.message : String(error),
-						...(line.source ? { reply: { status: "pending" as const, text: "这条消息处理未完成，已保留在 Rally 收件箱。请检查已有进展后重试，后续消息暂时排队。" } } : {}) });
+				if (!this.disposed && !this.pausing && this.canRun() &&
+					(line.delivery?.status === "queued" || line.delivery?.status === "processing")) {
+					const started = line.delivery?.status === "processing";
+					const errorText = error instanceof Error ? error.message : String(error);
 					this.setInboxPaused(true);
-					this.imWaiters.get(line.id)?.("消息处理失败，请在 Rally 查看并重试。");
+					this.setDelivery(line, {
+						...(started ? { status: "interrupted", error: `${TURN_INTERRUPTED} ${errorText}` } : { status: "failed", notStarted: true, error: errorText }),
+						...(line.source && started && !this.imWaiters.has(line.id)
+							? { reply: { status: "pending", text: "这条消息处理未完成。请在 Rally 核对已有进展后再发新指令，后续消息暂时排队。" } } : {}),
+					});
+					this.imWaiters.get(line.id)?.("消息处理失败，请在 Rally 核对已有进展。");
 				}
 			} finally {
 				this.imWaiters.get(line.id)?.(null);
@@ -500,20 +519,30 @@ export class MainAgent {
 				const reply = line.delivery?.reply;
 				if (this.disposed || !this.canRun()) break;
 				if (reply?.status !== "pending" || !line.source || !this.canReply?.(line.source)) continue;
-				this.setDelivery(line, { ...line.delivery!, reply: { ...reply, status: "sending" } });
+				// Persist the attempt before handing it to the connector. If recording the outcome
+				// fails, leave "sending" on disk: it must never appear safe to replay.
+				this.setDelivery(line, { ...line.delivery!, reply: { text: reply.text, status: "sending" } });
+				let outcome: NonNullable<ChatDelivery["reply"]>;
+				let timer: NodeJS.Timeout | undefined;
 				try {
-					await this.reply(line.source, reply.text);
-					if (!this.disposed) this.setDelivery(line, { ...line.delivery!, reply: { ...reply, status: "sent" } });
+					await Promise.race([this.reply(line.source, reply.text), new Promise<never>((_, reject) => {
+						timer = setTimeout(() => reject(Error("IM reply deadline exceeded")), REPLY_TIMEOUT_MS);
+						timer.unref();
+					})]);
+					outcome = { text: reply.text, status: "sent" };
 				} catch (error) {
-					if (!this.disposed) this.setDelivery(line, { ...line.delivery!, reply: { ...reply, status: "failed", error: String(error) } });
-				}
+					outcome = error instanceof ImReplyNotSent
+						? { text: reply.text, status: "failed", notSent: true, error: error.message }
+						: { text: reply.text, status: "unknown", error: REPLY_UNKNOWN };
+				} finally { clearTimeout(timer); }
+				if (!this.disposed) this.setDelivery(line, { ...line.delivery!, reply: outcome });
 			}
 		} finally { this.replying = false; }
 	}
 
 	async abort(): Promise<void> {
 		this.setInboxPaused(true);
-		this.inputError = "已停止处理；如需继续，请重试这条消息。";
+		this.inputError = "已停止处理；请核对已有进展。";
 		const session = this.session;
 		if (!session) return;
 		try { await session.abort(); }
@@ -562,7 +591,7 @@ export class MainAgent {
 	}
 
 	private hasPendingInbox(): boolean {
-		return this.messages.some(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" ||
+		return this.messages.some(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" || line.delivery?.status === "interrupted" ||
 			line.delivery?.reply && ["pending", "sending", "failed"].includes(line.delivery.reply.status));
 	}
 
@@ -659,18 +688,14 @@ export class MainAgent {
 			this.session = session;
 			this.compactions = compactions;
 			candidate = undefined;
-			let selectedRelayIds: string[] = [];
-			const prepareModelMessages = session.agent.prepareModelMessages;
-			session.agent.prepareModelMessages = async (messages, model, signal) => {
-				const prepared = await prepareModelMessages?.(messages, model, signal) ?? messages;
-				// A rejected preflight never acknowledges delivery. Compaction may have
-				// selected a different projection during prepareModelMessages.
-				for (const id of selectedRelayIds) this.queuedRelays.delete(id);
-				if (selectedRelayIds.length) this.onRelayRead?.(selectedRelayIds);
-				return prepared;
-			};
 			const transform = session.agent.transformContext;
 			session.agent.transformContext = async (messages, signal) => {
+				// Only pending relays in this projection can be acknowledged by the
+				// corresponding successful assistant response. Compaction can replace it.
+				this.selectedRelayIds = [];
+				for (const message of messages) if (message.role === "custom" && message.customType === "rally-relay") {
+					for (const id of relayIds(message.details)) if (this.queuedRelays.has(id)) this.attemptedRelayIds.add(id);
+				}
 				let context = transform ? await transform(messages, signal) : messages;
 				const schedules = this.scheduleState?.();
 				if (schedules) {
@@ -699,7 +724,8 @@ export class MainAgent {
 					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
 					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-memory", display: false, timestamp: Date.now(), content: memory }, ...context.slice(index)];
 				}
-				selectedRelayIds = context.flatMap((message) => message.role === "custom" && message.customType === "rally-relay" ? relayIds(message.details) : []);
+				this.selectedRelayIds = [...new Set(context.flatMap(message =>
+					message.role === "custom" && message.customType === "rally-relay" ? relayIds(message.details).filter(id => this.queuedRelays.has(id)) : []))];
 				const workspace = this.workspace?.();
 				if (workspace) {
 					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
@@ -814,10 +840,13 @@ export class MainAgent {
 			case "agent_settled":
 				this.header = { ...this.header, loopResult: { outcome: event.aborted ? "aborted" : this.loopFailed ? "error" : "completed", at: Date.now() } };
 				this.emit({ type: "header", header: this.header });
-				if (event.aborted && this.activeInput) this.inputError ??= "处理被中断，请检查已有进展后重试。";
+				if (event.aborted && this.activeInput) this.inputError ??= "处理被中断，请核对已有进展。";
 				this.contextBefore = undefined;
 				if (this.session) this.rotateSession(this.session.sessionManager);
+				const failedRelayIds = [...this.attemptedRelayIds];
 				this.queuedRelays.clear();
+				this.selectedRelayIds = [];
+				this.attemptedRelayIds.clear();
 				for (const line of new Set(this.toolLines.values())) {
 					for (const call of line.toolCalls ?? []) if (call.status === "running") { call.status = "interrupted"; call.endedAt = Date.now(); }
 					this.logLine(line); this.emit({ type: "message", message: clone(line) });
@@ -825,7 +854,7 @@ export class MainAgent {
 				this.toolLines.clear();
 				this.refreshHeader();
 				this.setBusy(false);
-				this.onSettled?.(event.aborted);
+				this.onSettled?.(event.aborted, failedRelayIds.length ? failedRelayIds : undefined);
 				queueMicrotask(() => this.available());
 				return;
 			case "tool_execution_start": {
@@ -876,13 +905,21 @@ export class MainAgent {
 				this.finishStreaming();
 				if (this.activeInput && !this.inboxPaused && event.message.stopReason !== "error" && event.message.stopReason !== "aborted") this.inputError = undefined;
 				this.loopFailed = event.message.stopReason === "error";
+				if (["stop", "toolUse"].includes(event.message.stopReason) && this.selectedRelayIds.length) {
+					this.onRelayRead?.(this.selectedRelayIds);
+					for (const id of this.selectedRelayIds) {
+						this.queuedRelays.delete(id);
+						this.attemptedRelayIds.delete(id);
+					}
+					this.selectedRelayIds = [];
+				}
 				if (event.message.stopReason === "error") {
 					const error = event.message.errorMessage || "模型未能完成这条消息。";
 					if (error.includes("CONTEXT_BUDGET_EXCEEDED")) this.setInboxPaused(true);
 					if (this.activeInput) this.inputError = error;
 					this.addSystemLine(`模型调用失败：${error}`);
 				} else if (event.message.stopReason === "aborted" && this.activeInput) {
-					this.inputError ??= "处理被中断，请检查已有进展后重试。";
+					this.inputError ??= "处理被中断，请核对已有进展。";
 				}
 		}
 	}
@@ -1040,11 +1077,18 @@ export class MainAgent {
 
 	private recoverInbox(): void {
 		for (const line of this.messages) {
-			if (line.delivery?.status === "processing") {
-				this.setDelivery(line, { status: "failed", error: "上次处理被中断，可能已有部分操作完成。请检查进展后重试。" });
-				this.setInboxPaused(true);
-			} else if (line.delivery?.reply?.status === "sending") {
-				this.setDelivery(line, { ...line.delivery, reply: { ...line.delivery.reply, status: "failed", error: "上次发送结果不明，请先检查原聊天；重发可能重复。" } });
+			const delivery = line.delivery;
+			if (!delivery) continue;
+			const uncertainTurn = delivery.status === "processing" || (delivery.status === "failed" && !delivery.notStarted);
+			const reply = delivery.reply;
+			const uncertainReply = reply?.status === "sending" || (reply?.status === "failed" && !reply.notSent);
+			if (uncertainTurn || uncertainReply) {
+				if (uncertainTurn) this.setInboxPaused(true);
+				this.setDelivery(line, {
+					...delivery,
+					...(uncertainTurn ? { status: "interrupted" as const, error: TURN_INTERRUPTED } : {}),
+					...(uncertainReply && reply ? { reply: { text: reply.text, status: "unknown" as const, error: REPLY_UNKNOWN } } : {}),
+				});
 			}
 		}
 	}

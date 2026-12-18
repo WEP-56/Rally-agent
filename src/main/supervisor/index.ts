@@ -218,11 +218,11 @@ export class Supervisor {
 				onAvailable: () => { this.relay?.available(); this.scheduler?.tick(); },
 				beforeInput: async () => { await this.coach?.interrupt(); },
 				beforeUserTurn: () => this.relay.prepareUserTurn(),
-				onSettled: (aborted) => {
+				onSettled: (aborted, failedRelayIds) => {
 					if (this.disposed) return;
 					this.gates.fallback(this.relay.takeDeliveredGates());
 					this.store.fallbackQuestions(this.relay.takeDeliveredQuestions());
-					this.relay.settled(aborted);
+					this.relay.settled(aborted, failedRelayIds);
 				},
 			});
 			this.relay = new Relay(this.main, this.events, this.store);
@@ -425,6 +425,7 @@ export class Supervisor {
 				...(task.jobs ?? []).filter(job => /^J-\d+$/.test(job.id)).map(job => join(this.paths.jobsDir, `${job.id}.log`)),
 				...(task.services ?? []).filter(service => /^S-\d+$/.test(service.id)).map(service => join(this.paths.jobsDir, `${service.id}.log`))];
 			for (const file of files) { try { unlinkSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
+			this.schedules.holdUnverified(task);
 			this.store.finishDelete(taskId);
 			this.resources.release(`task:${taskId}`);
 			this.options.emitServices?.(this.services.state());
@@ -536,9 +537,9 @@ export class Supervisor {
 		for (const task of this.store.list()) {
 			if (task.ended) continue;
 			const open = task.runs.find((run) => !run.endedAt);
-			if (!open) continue;
-			if (open.inactivityPausedAt !== undefined) continue;
-			this.store.endRunInterrupted(task.id, "interrupted");
+			if (!open) { this.store.operations.reconcile(task); continue; }
+			this.store.recoverWorker(task, open);
+			if (!open.endedAt) continue;
 			interrupted.push(this.store.get(task.id) ?? task);
 		}
 		return interrupted;

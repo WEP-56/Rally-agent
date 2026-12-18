@@ -49,6 +49,10 @@ export interface TaskRun {
 	lastReport?: { state: ReportState; summary: string; at: number; attachments?: ResourceRef[] };
 	/** One automatic inactivity retry per run, preserved in task facts. */
 	stallRetries?: number;
+	/** Resumed after interruption: confirmed effects may not be replayed. */
+	recoveryFence?: boolean;
+	/** Automatic continuation can read/verify but cannot issue new effects. */
+	verifyOnly?: boolean;
 }
 
 export type TaskInputKind = "steer" | "answer" | "resume" | "upstream" | "job_done" | "gate_result" | "nudge";
@@ -303,7 +307,7 @@ function derive(
 	}
 	const hasResume = lastRun?.endedAt !== undefined && task.inputs.some((input) => input.kind === "resume" && input.deliveredAt === undefined && input.at >= lastRun.endedAt!);
 	if (lastRun?.endReason === "interrupted" && !hasResume) {
-		return { status: "interrupted", statusText: "因 Rally 重启中断" };
+		return { status: "interrupted", statusText: lastRun.recoveryFence && lastRun.lastReport?.state === "blocked" ? "已暂停 · 待核实操作结果" : "因 Rally 重启中断" };
 	}
 	if (lastRun?.endReason === "blocked" && !hasResume) {
 		return { status: "blocked", statusText: "受阻" };

@@ -243,10 +243,18 @@ export interface ChatLine {
 }
 
 export interface ChatDelivery {
-	status: "queued" | "processing" | "done" | "failed" | "cancelled";
+	status: "queued" | "processing" | "done" | "failed" | "interrupted" | "cancelled";
 	retried?: boolean;
+	/** The original turn was never admitted to the model. Legacy failures lack this evidence. */
+	notStarted?: true;
 	error?: string;
-	reply?: { status: "pending" | "sending" | "sent" | "failed" | "cancelled"; text: string; error?: string };
+	reply?: {
+		status: "pending" | "sending" | "sent" | "failed" | "unknown" | "cancelled";
+		text: string;
+		error?: string;
+		/** Positive evidence that the connector never attempted sending this reply. */
+		notSent?: true;
+	};
 }
 
 export type InboxAction = { action: "resume" } | { action: "cancel" | "retry"; id: string };
