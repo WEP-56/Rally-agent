@@ -121,6 +121,14 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import {
+	estimateProviderInput,
+	estimateRequestInput,
+	providerOutputLimit,
+	REQUEST_BUDGET_ERROR,
+	requestBudgetError,
+	requestOutputReserve,
+} from "./request-budget.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -851,13 +859,9 @@ export class AgentSession {
 			let prepared = await previousPrepareModelMessages?.(messages, model, signal) ?? messages;
 			if (model.contextWindow <= 0) return prepared;
 			const settings = this.settingsManager.getCompactionSettings(model);
-			const reserve = Math.min(settings.reserveTokens, model.maxTokens || settings.reserveTokens, Math.floor(model.contextWindow / 2));
-			const budget = model.contextWindow - reserve;
-			const estimate = () => {
-				const system = getCurrentSystemMessage(prepared);
-				return (system ? estimateTokens(system) : 0) + prepared.reduce((sum, message) => sum + (message.role === "system" ? 0 : estimateTokens(message)), 0);
-			};
-			if (estimate() <= budget) return prepared;
+			const reserve = requestOutputReserve(model, settings.reserveTokens);
+			let input = estimateRequestInput(prepared, model);
+			if (input + reserve <= model.contextWindow) return prepared;
 			if (settings.enabled) {
 				await this._runAutoCompaction("threshold", false);
 				signal?.throwIfAborted();
@@ -865,11 +869,34 @@ export class AgentSession {
 				const transformed = await this.agent.transformContext?.(projection.messages, signal) ?? projection.messages;
 				prepared = await this.agent.convertToLlm(transformed);
 				prepared = await previousPrepareModelMessages?.(prepared, model, signal) ?? prepared;
+				input = estimateRequestInput(prepared, model);
 			}
-			if (estimate() > budget) {
-				throw new Error(`CONTEXT_BUDGET_EXCEEDED: 实际请求（含动态快照）估算 ${estimate()} tokens，输入预算 ${budget}。已停止发送；请缩小工具结果或动态快照，或切换更大上下文模型。历史记录未删除。`);
-			}
+			if (input + reserve > model.contextWindow) throw requestBudgetError(input, reserve, model.contextWindow);
 			return prepared;
+		};
+		const previousPrepareModelOptions = this.agent.prepareModelOptions;
+		this.agent.prepareModelOptions = (model, context, options) => {
+			const prepared = { ...options, ...previousPrepareModelOptions?.(model, context, options) };
+			if (model.contextWindow <= 0) return { maxTokens: prepared.maxTokens, onPayload: prepared.onPayload };
+			const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
+			const projectedInput = estimateRequestInput(context.messages, model);
+			const room = model.contextWindow - projectedInput;
+			const desiredOutput = prepared.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : reserve);
+			return {
+				// Let the adapter keep its existing clamping and reasoning defaults. Only cap when the
+				// final projection leaves less room than the configured output ceiling.
+				maxTokens: room < desiredOutput ? room : prepared.maxTokens,
+				onPayload: async (payload, payloadModel) => {
+					const adapterOutput = providerOutputLimit(payload);
+					const replacement = await prepared.onPayload?.(payload, payloadModel);
+					const finalPayload = replacement === undefined ? payload : replacement;
+					const input = Math.max(projectedInput, estimateProviderInput(finalPayload));
+					const finalOutput = providerOutputLimit(finalPayload);
+					const output = Math.max(reserve, finalOutput ?? (adapterOutput === undefined ? 0 : desiredOutput));
+					if (input + output > model.contextWindow) throw requestBudgetError(input, output, model.contextWindow);
+					return replacement;
+				},
+			};
 		};
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
@@ -3135,6 +3162,9 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		// A local rejection already ran the preflight recovery, or the mutated provider payload
+		// failed afterward. Do not trigger another summary for the same blocked request.
+		if (assistantMessage.errorMessage?.includes(REQUEST_BUDGET_ERROR)) return false;
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
@@ -3900,6 +3930,7 @@ export class AgentSession {
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
+		if (message.errorMessage?.includes(REQUEST_BUDGET_ERROR)) return false;
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
 		return isRetryableAssistantError(message);
