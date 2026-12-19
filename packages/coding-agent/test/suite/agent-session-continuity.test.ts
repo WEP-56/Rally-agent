@@ -88,6 +88,28 @@ describe("live continuity compaction (offline)", () => {
 		expect(observed).toBe(2);
 	});
 
+	it("skips bulky escaped evidence without losing a smaller source later in the archive", async () => {
+		const h = await setup(16384);
+		const early = { ref: "chat:5:0:fixture", text: "早期记录：允许查看。", role: "user" };
+		const later = { ref: "chat:6:0:fixture", text: "较小但相关的后续要求。", role: "user" };
+		const bulky = '\u0000"\n𠮷'.repeat(5000);
+		h.snapshot.evidence = [
+			early,
+			...Array.from({ length: 1000 }, (_, n) => ({ ref: `history:${n}`, text: bulky, role: "user" })),
+			later,
+		];
+		h.setResponses([(context) => {
+			const message = context.messages.findLast(item => item.role === "user")!;
+			const payload = JSON.parse(typeof message.content === "string" ? message.content : JSON.stringify(message.content));
+			expect(payload.evidence).toEqual([early, later]);
+			expect(payload.omittedEvidence).toBe(1000);
+			expect(payload.required[0].text).toBe(activeSource.text);
+			return fauxAssistantMessage(JSON.stringify(draft()));
+		}]);
+		expect((await h.session.compact()).summary).toContain(activeSource.text);
+	});
+
+
 	it("rejects an oversized generated summary even when the protected original has its own allowance", async () => {
 		const h = await setup(32768);
 		const before = h.sessionManager.getLeafId();

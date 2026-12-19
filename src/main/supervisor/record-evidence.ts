@@ -210,7 +210,7 @@ export function collectEvidence(
 		const admitted = modelVisible(source.status);
 		return {
 			seq: event.seq,
-			firstSeq: firstSeq(source.id, event.seq),
+			firstSeq: event.seq,
 			id: source.id,
 			status: source.status,
 			text: admitted ? source.text : "",
@@ -293,20 +293,52 @@ export function collectEvidence(
 	// but nothing requires opening the rest of the archival payloads.
 	const from = Math.max(reset, firstActive === null ? floor : Math.min(floor, firstActive - 1));
 	const rows = new Map<string, EvidenceUserEvent>();
-	for (const event of events.scan({ kinds: ["chat_message"], key: "chat:role:user", afterSeq: from, toSeq: asOfSeq, reverse: true })) {
-		const source = chat(event);
-		if (source?.role === "user" && !rows.has(source.id)) rows.set(source.id, userEvidence(event, source));
+	let maxAdmittedId = 0;
+	// Visit newest first: save the final (possibly withdrawn) state once, and update only
+	// firstSeq on each earlier occurrence. Never look up a message ID inside this loop.
+	function collectRange(afterSeq: number, toSeq: number) {
+		for (const event of events.scan({ kinds: ["chat_message"], key: "chat:role:user", afterSeq, toSeq, reverse: true })) {
+			const source = chat(event);
+			if (source?.role !== "user") continue;
+			const latest = rows.get(source.id);
+			if (latest) { latest.firstSeq = event.seq; continue; }
+			const row = userEvidence(event, source);
+			rows.set(source.id, row);
+			if (row.ref) maxAdmittedId = Math.max(maxAdmittedId, Number(event.data.n));
+		}
+	}
+	collectRange(from, asOfSeq);
+	let cursor = from;
+	let priorMax = cursor > reset ? events.lastChatId(cursor) : 0;
+	// A late update does not make an older request the latest original. A fresh ID
+	// above the prefix high-water proves that nothing before the cursor can win.
+	for (let span = 64; cursor > reset && maxAdmittedId <= priorMax; span *= 2) {
+		const next = Math.max(reset, cursor - span);
+		collectRange(next, cursor);
+		cursor = next;
+		priorMax = cursor > reset ? events.lastChatId(cursor) : 0;
+	}
+	// Some touched IDs may predate even that range. Resolve their original positions
+	// together from compact prefix metadata; only hydrate a matching source to validate it.
+	const pending = new Map<string, EvidenceUserEvent>();
+	if (cursor > reset) for (const row of rows.values()) {
+		const id = Number(row.id.slice(1));
+		if (id <= priorMax) pending.set("chat:" + id, row);
+	}
+	if (pending.size) for (const entry of events.scanRows({ kinds: ["chat_message"], key: "chat:role:user", afterSeq: reset, toSeq: cursor })) {
+		const key = entry.keys.find(key => pending.has(key));
+		if (!key) continue;
+		const row = pending.get(key)!;
+		const original = events.at(entry.seq);
+		if (!original || chat(original)?.id !== row.id) continue;
+		row.firstSeq = entry.seq;
+		pending.delete(key);
+		if (!pending.size) break;
 	}
 	const userEvents = [...rows.values()].filter(row => row.seq > floor).sort((a, b) => a.firstSeq - b.firstSeq);
 	let latestAdmitted: EvidenceUserEvent | undefined;
-	// Prefer the latest *original* chat message, not a late status update to an older message.
-	for (const event of events.scan({ kinds: ["chat_message"], key: "chat:role:user", afterSeq: reset, toSeq: asOfSeq, reverse: true })) {
-		const source = chat(event);
-		if (source?.role !== "user" || firstSeq(source.id, event.seq) !== event.seq) continue;
-		const cached = rows.get(source.id);
-		const latest = cached ? undefined : chatById(events, source.id, true, reset);
-		const admitted = cached ?? (latest && userEvidence(latest, chat(latest)!));
-		if (admitted?.ref) { latestAdmitted = admitted; break; }
+	for (const row of rows.values()) {
+		if (row.ref && (!latestAdmitted || row.firstSeq > latestAdmitted.firstSeq)) latestAdmitted = row;
 	}
 	const activeRevisions = {
 		fromSeq: firstActive,

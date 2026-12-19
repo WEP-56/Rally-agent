@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AgentMessage } from "@rally/agent-core";
 import { type Api, getCurrentSystemMessage, type Model, normalizeContext } from "@rally/ai";
 import { convertToLlm, createCompactionSummaryMessage } from "../messages.ts";
-import { estimateRequestInput } from "../request-budget.ts";
+import { estimateRequestInput, estimateRequestText } from "../request-budget.ts";
 import { buildSessionProjection, type SessionEntry } from "../session-manager.ts";
 import { estimateProjectedContextTokens } from "./compaction.ts";
 import { serializeConversation } from "./utils.ts";
@@ -225,25 +225,33 @@ export function buildContinuityRequest(
 				},
 			],
 		});
-	const fits = (context: ReturnType<typeof messages>) =>
-		model.contextWindow <= 0 ||
-		estimateRequestInput(context.messages, model) + maxTokens + 128 <= model.contextWindow;
+	const inputLimit = model.contextWindow > 0 ? model.contextWindow - maxTokens - 128 : Infinity;
+	const size = (context: ReturnType<typeof messages>) =>
+		inputLimit === Infinity ? 0 : estimateRequestInput(context.messages, model);
 	let context = messages("", [], 0);
-	if (!fits(context))
+	let inputTokens = size(context);
+	if (inputTokens > inputLimit)
 		throw new Error("CONTINUITY_BUDGET: authoritative requirements do not fit the generation request");
 	const selected: ContinuitySource[] = [];
 	for (const source of request.evidence) {
+		// In this single JSON text block, adding a source can only reclaim one ASCII
+		// digit in omittedEvidence. Allow two tokens for that digit and rounding.
+		// Skip definite misses without serializing/estimating an almost-full prompt again.
+		if (inputLimit !== Infinity && inputTokens + estimateRequestText(JSON.stringify(source)) - 2 > inputLimit)
+			continue;
 		const next = messages("", [...selected, source], 0);
-		if (fits(next)) {
+		const tokens = size(next);
+		if (tokens <= inputLimit) {
 			selected.push(source);
 			context = next;
+			inputTokens = tokens;
 		}
 	}
 	let history = "";
 	for (let i = plan.closed.length - 1; i >= 0; i--) {
 		const row = serializeConversation(convertToLlm([plan.closed[i]]));
 		const next = messages(row + "\n" + history, selected, plan.closed.length - i);
-		if (!fits(next)) break;
+		if (size(next) > inputLimit) break;
 		history = row + "\n" + history;
 		context = next;
 	}

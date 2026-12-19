@@ -80,6 +80,13 @@ describe("Rally chat search history", () => {
 		const earlier = main.historyPage({ before: result.next, conversationId: "main" });
 		expect(earlier.messages[0].id).toBe("#1");
 		expect(earlier.messages.at(-1)?.id).toBe("#15");
+		const forward = main.historyPage({ after: 15, conversationId: "main" });
+		expect(forward.messages).toEqual(result.messages);
+		expect(forward.next).toBe(55);
+		expect(main.historyPage({ after: forward.next, conversationId: "main" }).messages[0].id).toBe("#56");
+		expect(main.historyPage({ after: 214, conversationId: "main" })).toMatchObject({ messages: [{ id: "#215" }], next: undefined });
+		expect(main.historyPage({ after: 215, conversationId: "main" }).messages).toEqual([]);
+		expect(() => main.historyPage({ before: 30, after: 15, conversationId: "main" })).toThrow("CHAT_HISTORY_CURSOR_INVALID");
 		expect(main.quote({ id: "#2", withProposal: true })?.text).toBe("之前的本地方案\n\n同意只写本地");
 		expect(main.search({ query: "只写本地" }).messages).toMatchObject([{ id: "#2", quotable: true }]);
 		expect(main.search({ id: "#4" }).messages).toEqual([]);
@@ -109,6 +116,7 @@ describe("Rally chat search history", () => {
 		expect(main.historyPage({ before: 9001, conversationId: current }).messages.map((line) => line.id)).toEqual([
 			"#5",
 		]);
+		expect(main.historyPage({ after: 1, conversationId: current }).messages.map(line => line.id)).toEqual(["#5"]);
 		expect(main.quote({ id: "#5" })?.text).toBe("新会话低编号");
 		expect(main.quote({ id: "#9000" })).toBeNull();
 	});

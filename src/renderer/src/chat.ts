@@ -7,6 +7,14 @@ import { applyChat } from "../../shared/cloud-state";
 import { cloudRead } from "./cloud-cache";
 
 const ARCHIVE_WINDOW = 240; // Six explicit backscroll pages; the host is the durable copy.
+type ArchiveWindow = ChatPage & { through: number }; // Exclusive end proven by the page response, including sparse IDs.
+const lineNumber = (line: ChatLine) => Number(line.id.slice(1));
+
+export interface HistoryGap {
+	archiveIds: ReadonlySet<string>;
+	loadNewer(): Promise<void>;
+}
+
 const EMPTY: ChatState = {
 	messages: [],
 	header: { activity: null, showCompact: false, showNewConversation: false },
@@ -24,6 +32,8 @@ export interface ChatController {
 	moreHistory: boolean;
 	loadHistory(): Promise<void>;
 	clearHistory?: () => void;
+	historyGap?: HistoryGap;
+	pinnedIds: ReadonlySet<string>;
 	header: ChatState["header"];
 	conversation?: ChatState["conversation"];
 	busy: boolean;
@@ -40,12 +50,21 @@ export interface ChatController {
 export function useChat(): ChatController {
 	const [state, setState] = useState<ChatState>(() => cloudRead<ChatState>(IpcChannel.chatState) ?? EMPTY);
 
+	const [older, setOlder] = useState<ArchiveWindow>();
 	useEffect(() => {
 		let alive = true;
 		let snapshotReceived = false;
 		const unsubscribe = window.rally.chat.onEvent((event) => {
 			if (event.type === "snapshot") snapshotReceived = true;
-			if (alive) setState((current) => applyChat(current, event));
+			if (!alive) return;
+			setState((current) => applyChat(current, event));
+			if (event.type === "message" || event.type === "snapshot") setOlder(page => {
+				if (!page) return page;
+				if (event.type === "snapshot" && (event.state.conversation?.id ?? "main") !== page.conversationId) return undefined;
+				const changes = new Map((event.type === "message" ? [event.message] : event.state.messages).map(line => [line.id, line]));
+				if (!page.messages.some(line => changes.has(line.id))) return page;
+				return { ...page, messages: page.messages.map(line => changes.get(line.id) ?? line) };
+			});
 		});
 		void window.rally.chat
 			.getState()
@@ -60,35 +79,49 @@ export function useChat(): ChatController {
 	}, []);
 
 	const logical = state.conversation?.id ?? "main";
-	const [older, setOlder] = useState<ChatPage>();
-	const loading = useRef(false);
+	const request = useRef<object | null>(null);
 	const currentLogical = useRef(logical);
-	currentLogical.current = logical;
+	if (currentLogical.current !== logical) {
+		currentLogical.current = logical;
+		request.current = null;
+	}
 	const history = older?.conversationId === logical ? older : undefined;
 	const before = history ? history.next : state.historyBefore;
-	const loadHistory = useCallback(async () => {
-		if (!before || loading.current) return;
-		loading.current = true;
+	const gap = !!history && state.historyBefore !== undefined && history.through < state.historyBefore;
+	const loadPage = async (newer: boolean) => {
+		const last = history?.messages.at(-1);
+		const cursor = newer ? last && lineNumber(last) : before;
+		if (!cursor || request.current) return;
+		const token = request.current = {};
 		try {
-			const page = await window.rally.chat.history({ conversationId: logical, before });
-			if (currentLogical.current !== page.conversationId) return;
-			setOlder((previous) => ({
-				...page,
-				messages: [...page.messages, ...(previous?.conversationId === logical ? previous.messages : [])].slice(
-					0,
-					ARCHIVE_WINDOW,
-				),
-			}));
+			const page = await window.rally.chat.history({ conversationId: logical, ...(newer ? { after: cursor } : { before: cursor }) });
+			if (request.current !== token || currentLogical.current !== logical || page.conversationId !== logical) return;
+			setOlder(previous => {
+				const old = previous?.conversationId === logical ? previous.messages : [];
+				if (newer) {
+					const joined = [...old, ...page.messages];
+					const kept = joined.slice(-ARCHIVE_WINDOW);
+					const end = lineNumber(kept.at(-1)!) + 1;
+					return { conversationId: logical, messages: kept, next: kept.length < joined.length ? lineNumber(kept[0]) : before,
+						through: page.next ? end : Math.max(end, state.historyBefore ?? 0) };
+				}
+				const joined = [...page.messages, ...old];
+				const kept = joined.slice(0, ARCHIVE_WINDOW);
+				return { ...page, messages: kept, through: kept.length < joined.length ? lineNumber(kept.at(-1)!) + 1 : history?.through ?? cursor };
+			});
 		} finally {
-			loading.current = false;
+			if (request.current === token) request.current = null;
 		}
-	}, [before, logical]);
-	const clearHistory = useCallback(() => setOlder(undefined), []);
+	};
+	const clearHistory = useCallback(() => { request.current = null; setOlder(undefined); }, []);
 	const messages = history
-		? [...new Map([...history.messages, ...state.messages].map((line) => [line.id, line])).values()].sort(
-				(a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)),
-			)
+		? [...new Map([...history.messages, ...state.messages].map((line) => [line.id, line])).values()].sort((a, b) => lineNumber(a) - lineNumber(b))
 		: state.messages;
+
+	const archivedIds = new Set(history?.messages.map(line => line.id));
+	const pinnedIds = new Set(state.messages.filter(line =>
+		state.historyBefore !== undefined && lineNumber(line) < state.historyBefore && !archivedIds.has(line.id),
+	).map(line => line.id));
 
 	// The backend records failures as system lines, so these only guard IPC transport errors.
 	const send = useCallback((text: string, attachments?: string[]) => {
@@ -105,7 +138,9 @@ export function useChat(): ChatController {
 		...state,
 		messages,
 		moreHistory: !!before,
-		loadHistory,
+		loadHistory: () => loadPage(false),
+		historyGap: gap ? { archiveIds: archivedIds, loadNewer: () => loadPage(true) } : undefined,
+		pinnedIds,
 		clearHistory: history ? clearHistory : undefined,
 		send,
 		abort,

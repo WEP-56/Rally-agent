@@ -22,7 +22,8 @@ import { RichText } from "./RichText";
 import { GateCard } from "./GateCard";
 import { QuestionCard } from "./QuestionCard";
 import { StatusBadge } from "./status";
-import { conversationItems } from "../conversation";
+import { conversationItems, type ConversationItem } from "../conversation";
+import type { HistoryGap } from "../chat";
 import type { ResourceRef } from "../../../shared/resources";
 import { useAttachments } from "../attachments";
 import { AttachmentCards, PendingThumbnail, fileSize } from "./Attachments";
@@ -107,6 +108,8 @@ export function ChatPanel({
 	onShowHistory,
 	onLoadOlder,
 	onClearOlder,
+	historyGap,
+	pinnedIds,
 	historyBefore,
 	header,
 	conversationId,
@@ -128,6 +131,8 @@ export function ChatPanel({
 	onShowHistory?: () => void;
 	onLoadOlder?: () => Promise<void>;
 	onClearOlder?: () => void;
+	historyGap?: HistoryGap;
+	pinnedIds?: ReadonlySet<string>;
 	historyBefore?: number;
 	header: ChatHeaderState;
 	conversationId?: string;
@@ -183,7 +188,16 @@ export function ChatPanel({
 	const visibleMessages = messages.filter((message) => message.attachments?.length || message.text.trim() || message.blocks?.some(block => block.type === "text" && block.text.trim()) || message.taskRef);
 	const credentials = useCredentials();
 	const browsers = useAgentBrowsers();
-	const conversation = conversationItems(visibleMessages, questions, tasks, historyBefore, credentials.state.requests, browsers);
+	// Separate pinned outliers and disconnected pages before grouping assistant replies.
+	const pinned = visibleMessages.filter(line => pinnedIds?.has(line.id));
+	const timeline = visibleMessages.filter(line => !pinnedIds?.has(line.id));
+	const archived = historyGap ? timeline.filter(line => historyGap.archiveIds.has(line.id)) : [];
+	const recent = historyGap ? timeline.filter(line => !historyGap.archiveIds.has(line.id)) : timeline;
+	const conversation: (ConversationItem | { role: "history-marker"; id: "pins" | "timeline" | "gap" })[] = [
+		...(pinned.length ? [{ role: "history-marker", id: "pins" } as const, ...pinned, { role: "history-marker", id: "timeline" } as const] : []),
+		...(historyGap ? [...conversationItems(archived), { role: "history-marker", id: "gap" } as const] : []),
+		...conversationItems(recent, questions, tasks, historyBefore, credentials.state.requests, browsers),
+	];
 	const latestGateId = conversation.findLast(item => item.role === "gate")?.id;
 	const queuedCount = messages.filter(message => message.delivery?.status === "queued").length;
 
@@ -307,6 +321,13 @@ export function ChatPanel({
     finally { setResumePending(false); }
   }
 
+  function pageHistory(load: () => Promise<void>, anchor?: HTMLElement | null) {
+    if (anchor?.dataset.chatLine) archiveAnchor.current = { id: anchor.dataset.chatLine, top: anchor.getBoundingClientRect().top };
+    followTail.current = false;
+    setHistoryLoading(true);
+    action(load().catch(error => { archiveAnchor.current = undefined; throw error; }).finally(() => setHistoryLoading(false)));
+  }
+
   return (
     <div className="md3-chat-stage relative flex h-full min-w-0 flex-col" onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDrop={event => { if (event.dataTransfer.files.length) { event.preventDefault(); if (!sendPending) attachments.add(Array.from(event.dataTransfer.files)); } }}>
       <div ref={chatBody} className="chat-body relative flex min-h-0 flex-1 flex-col">
@@ -337,14 +358,8 @@ export function ChatPanel({
             {onLoadOlder && <ActionButton
               disabled={historyLoading}
               className="rounded-full px-3 py-1 text-xs text-muted hover:text-fg"
-              onClick={() => {
-                const node = scroller.current?.querySelector<HTMLElement>("[data-chat-line]");
-                if (node?.dataset.chatLine) archiveAnchor.current = {id:node.dataset.chatLine,top:node.getBoundingClientRect().top};
-                followTail.current = false;
-                setHistoryLoading(true);
-                action(onLoadOlder().catch(error => { archiveAnchor.current = undefined; throw error; })
-                  .finally(() => setHistoryLoading(false)));
-              }}>
+              onClick={() => pageHistory(onLoadOlder, [...(scroller.current?.querySelectorAll<HTMLElement>("[data-chat-line]") ?? [])]
+                .find(node => !pinnedIds?.has(node.dataset.chatLine!)))}>
               {historyLoading ? "读取中…" : "加载更早消息"}
             </ActionButton>}
             {onClearOlder && <ActionButton
@@ -368,7 +383,13 @@ export function ChatPanel({
             </motion.div>
           )}
           {conversation.map((m) =>
-            m.role === "browser" ? <AgentBrowserCard key={m.id} browser={m.browser} /> :
+            m.role === "history-marker" ? <div key={m.id} className="flex items-center justify-center gap-2 text-xs text-muted" data-history-section={m.id}>
+              {m.id === "pins" ? "较早保留的消息（非连续记录）" : m.id === "timeline" ? "聊天记录" :
+                <>中间还有聊天记录<ActionButton disabled={historyLoading} className="rounded-full px-3 py-1 hover:text-fg"
+                  onClick={event => pageHistory(historyGap!.loadNewer, event.currentTarget.parentElement?.previousElementSibling as HTMLElement)}>
+                  加载较新消息
+                </ActionButton></>}
+            </div> : m.role === "browser" ? <AgentBrowserCard key={m.id} browser={m.browser} /> :
             m.role === "credential" ? <CredentialCard key={m.id} request={m.request} changed={credentials.setState} /> :
             m.role === "gate" ? <GateCard key={m.id} taskId={m.taskId} gate={m.gate} openTask={() => openTask(m.taskId)} decide={(value) => window.rally.gates.decide(m.gate.id, value)} /> :
             m.role === "question" ? <QuestionCard key={m.id} {...m.record} answer={(option) => window.rally.tasks.answerOption(m.record.taskId, m.record.question.id, option)} /> : m.role === "system" ? (

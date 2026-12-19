@@ -136,3 +136,61 @@ test("archived exact readback preserves active revisions, visibility changes and
 		throw error;
 	}
 });
+
+test("Coach gathers final user states and first positions without a lookup per message", () => {
+	const home = mkdtempSync(join(tmpdir(), "rally-coach-range-"));
+	const events = new EventLog(join(home, "events-0001.jsonl"), 8 * 1024);
+	try {
+		const write = (n, status, text = "ordinary") => events.append("chat_message", { n, role: "user", text, delivery: {status} }).seq;
+		write(99, "done", "previous conversation");
+		const reset = events.append("chat_reset", {}).seq;
+		const first = new Map();
+		for (let id = 1; id <= 300; id++) first.set(id, write(id, "queued"));
+		const checkpoint = events.lastSeq();
+		// All these old IDs receive late, reverse-order statuses. Neither update
+		// order nor the pre-reset reuse of #99 may determine original ordering.
+		for (let id = 300; id >= 1; id--) write(id, id === 299 ? "cancelled" : "done", "updated:" + id);
+		write(435, "queued", "do not disclose");
+		const scan = events.scan.bind(events);
+		events.scan = function(options) {
+			assert.doesNotMatch(options?.key ?? "", /^chat:\d+$/, "one exact chat query per ID regresses to repeated scans");
+			return scan(options);
+		};
+		for (const since of [reset, checkpoint]) {
+			const cohort = collectEvidence(events, [], since);
+			assert.deepEqual(cohort.userEvents.slice(0, 300).map(row => row.firstSeq), [...first.values()]);
+			assert.equal(cohort.latestAdmitted.id, "#300");
+			assert.equal(cohort.latestAdmitted.text, "updated:300");
+			assert.equal(cohort.userEvents[298].ref, undefined);
+			assert.equal(cohort.userEvents[298].text, "");
+			assert.equal(cohort.userEvents.at(-1).text, "");
+		}
+		// A known fresh admitted ID short-circuits older media; an old touched
+		// ID still gets its true first position without reading unrelated bodies.
+		const delta = events.lastSeq();
+		write(1, "done");
+		write(438, "done");
+		const sourceReads = [];
+		events.scan = function*(options) {
+			for (const event of scan(options)) {
+				if (event.kind === "chat_message") sourceReads.push(event.seq);
+				yield event;
+			}
+		};
+		const cohort = collectEvidence(events, [], delta);
+		assert.equal(cohort.latestAdmitted.id, "#438");
+		assert.deepEqual(cohort.userEvents.map(row => row.firstSeq), [first.get(1), delta + 2]);
+		assert.deepEqual(sourceReads.filter(seq => seq <= delta), [first.get(1)]);
+		// Legacy IDs were not guaranteed to be allocated in first-appearance
+		// order. A smaller newly admitted ID wins, despite a late high-ID update.
+		const late = events.lastSeq();
+		const legacy = write(436, "done", "newest original intent");
+		write(438, "done", "late ack of older intent");
+		write(500, "cancelled", "ineligible high ID");
+		const crossing = collectEvidence(events, [], late);
+		assert.deepEqual(crossing.userEvents.map(row => row.id), ["#438", "#436", "#500"]);
+		assert.equal(crossing.latestAdmitted.id, "#436");
+		assert.equal(crossing.latestAdmitted.firstSeq, legacy);
+		assert.equal(collectEvidence(events, [], events.lastSeq()).latestAdmitted.id, "#436");
+	} finally { events.close(); rmSync(home, {recursive:true, force:true}); }
+});

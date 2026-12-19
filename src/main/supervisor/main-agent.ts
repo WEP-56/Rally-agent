@@ -250,14 +250,17 @@ export class MainAgent {
 
 	/** Current conversation only. Stable exclusive numeric ID cursor, pinned to the logical conversation. */
 	historyPage(input: unknown): ChatPage {
-		const { before, conversationId } = (input ?? {}) as {before?:unknown;conversationId?:unknown};
+		const { before, after, conversationId } = (input ?? {}) as {before?:unknown;after?:unknown;conversationId?:unknown};
+		const reverse = before !== undefined;
+		const cursor = reverse ? before : after;
 		const logical = this.conversation?.id ?? "main";
-		if (conversationId !== logical || typeof before !== "number" || !Number.isSafeInteger(before) || before <= 0)
+		if (conversationId !== logical || (reverse && after !== undefined) || typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor <= 0)
 			throw Error("CHAT_HISTORY_CURSOR_INVALID");
 		const messages:ChatLine[] = [];
 		let next: number | undefined;
 		let bytes = 0;
-		for (const line of this.chatLines({afterSeq:this.chatStartSeq,max:before-1,reverse:true,limit:CHAT_PAGE_LIMIT+1})) {
+		const range = reverse ? { max: cursor - 1 } : { min: cursor + 1 };
+		for (const line of this.chatLines({...range,afterSeq:this.chatStartSeq,reverse,limit:CHAT_PAGE_LIMIT+1})) {
 			const size = Buffer.byteLength(JSON.stringify(line));
 			if (messages.length && (messages.length >= CHAT_PAGE_LIMIT || bytes + size > 512 * 1024)) {
 				next = Number(messages.at(-1)!.id.slice(1));
@@ -266,7 +269,7 @@ export class MainAgent {
 			messages.push(clone(line));
 			bytes += size;
 		}
-		return {conversationId:logical, messages:messages.reverse(), next};
+		return {conversationId:logical, messages: reverse ? messages.reverse() : messages, next};
 	}
 
 	private chatWindowBefore(): number | undefined {

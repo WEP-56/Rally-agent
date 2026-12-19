@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -12,6 +12,8 @@ import { ModelStore } from "../../src/main/model-store.ts";
 import { ensureRallyDirs, resolveRallyPaths } from "../../src/main/paths.ts";
 import { contextContinuity } from "../../src/main/supervisor/context-coach.ts";
 import { EventLog } from "../../src/main/supervisor/event-log.ts";
+import { chatEvidence, readRecord } from "../../src/main/supervisor/record-evidence.ts";
+import { TaskSnapshot } from "../../src/main/supervisor/task-snapshot.ts";
 import { MainAgent } from "../../src/main/supervisor/main-agent.ts";
 import { TaskStore } from "../../src/main/supervisor/task-store.ts";
 import { defaultModel } from "../../src/shared/models.ts";
@@ -55,8 +57,9 @@ async function child(mode, home) {
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15_000);
 		throw new Error("Parent did not kill child at handoff boundary");
 	}
-	const events = new CrashLog(paths.eventsFile);
-	const tasks = new TaskStore(events, paths.workspaceDir, () => {});
+	const events = new CrashLog(paths.eventsFile, 24 * 1024);
+	const snapshot = new TaskSnapshot(paths.snapshotFile, events);
+	const tasks = new TaskStore(events, paths.workspaceDir, () => {}, undefined, snapshot.recover());
 	const provider = "handoff-crash-faux";
 	const faux = registerFauxProvider({ provider, models: [{ id: "main", contextWindow: 32768, maxTokens: 3072 }] });
 	const models = new ModelStore(paths.modelsFile);
@@ -106,6 +109,22 @@ async function child(mode, home) {
 				/Offline acknowledgement loss/);
 			await main.receiveFromIm(processed, source);
 			await waitFor(() => row(processed)?.delivery?.reply?.status === "unknown");
+			const originalRef = chatEvidence(events, row(original).id, true).ref;
+			// Seal the original chat, task and operation before compaction. Generic padding is not model evidence.
+			for (let i = 0; i < 64; i++) events.append("user_seen", { fixture: "x".repeat(1024) });
+			const sealed = readdirSync(join(paths.eventsFile, "..")).filter(name => name.endsWith(".jsonl.index"));
+			assert.ok(sealed.length >= 2, "originals should be cold before projection");
+			faux.setResponses([context => {
+				const input = JSON.parse(text(context.messages.findLast(message => message.role === "user")));
+				const required = input.required.find(item => item.text === original);
+				assert.ok(required, "compaction must receive the archived task requirement");
+				return fauxAssistantMessage(JSON.stringify({ sections: {
+					focus: [{ text: "COMPACTED_BEFORE_HANDOFF", refs: [] }],
+					requirements: input.required.map(item => ({ text: "按原文核对现行要求", refs: [item.ref] })),
+					state: [], decisions: [], open: [], lookup: [],
+				} }));
+			}]);
+			assert.equal(await main.reset(), true, main.state().notice);
 			canRun = false;
 			await main.send(queued);
 			await main.send(cancelled);
@@ -113,7 +132,9 @@ async function child(mode, home) {
 			await main.abort();
 			canRun = true;
 			const logicalId = main.state().conversation.id;
-			writeFileSync(join(home, "baseline.json"), JSON.stringify({ logicalId, taskId: task.id, runId: run.id, originalId: row(original).id, queuedId: row(queued).id, cancelledId: row(cancelled).id }));
+			assert.ok(snapshot.flush(), "save the trusted task checkpoint before the simulated crash");
+			const checkpoint = events.lastSeq();
+			writeFileSync(join(home, "baseline.json"), JSON.stringify({ logicalId, checkpoint, originalRef, taskId: task.id, runId: run.id, originalId: row(original).id, queuedId: row(queued).id, cancelledId: row(cancelled).id }));
 			faux.setResponses([context => {
 				const body = text(context.messages.findLast(message => message.role === "user"));
 				assert.ok(!body.includes(queued) && !body.includes(cancelled), "unadmitted body reached the Coach");
@@ -135,6 +156,8 @@ async function child(mode, home) {
 			const committed = mode === "resume-after";
 			assert.equal(main.state().conversation.id, baseline.logicalId);
 			assert.equal(main.quote({ id: baseline.originalId }).text, original);
+			assert.equal(snapshot.loadedSeq, baseline.checkpoint);
+			assert.equal(readRecord(events, tasks, { ref: baseline.originalRef }).text, original);
 			assert.equal(row(queued).id, baseline.queuedId);
 			assert.equal(row(queued).delivery.status, "queued");
 			assert.equal(row(cancelled).id, baseline.cancelledId);
@@ -149,6 +172,7 @@ async function child(mode, home) {
 				requests++;
 				const payload = context.messages.map(text).join("\n");
 				assert.equal(payload.includes(marker), committed, "wrong execution projection loaded");
+				assert.equal(payload.includes("COMPACTED_BEFORE_HANDOFF"), !committed);
 				assert.ok(payload.includes(original) && payload.includes(queued));
 				assert.ok(!payload.includes(cancelled));
 				return fauxAssistantMessage("安全继续原请求");
@@ -161,6 +185,7 @@ async function child(mode, home) {
 		}
 	} finally {
 		await main.dispose();
+		snapshot.dispose(false);
 		events.close();
 		faux.unregister();
 	}

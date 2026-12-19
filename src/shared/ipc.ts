@@ -308,7 +308,7 @@ export interface ChatPage { conversationId: string; messages: ChatLine[]; next?:
 
 export interface ChatApi {
 	getState(): Promise<ChatState>;
-	history(input: { conversationId: string; before: number }): Promise<ChatPage>;
+	history(input: { conversationId: string } & ({ before: number } | { after: number })): Promise<ChatPage>;
 	send(text: string, attachments?: string[]): Promise<void>;
 	abort(): Promise<void>;
 	inbox(input: InboxAction): Promise<void>;
