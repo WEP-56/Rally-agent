@@ -225,7 +225,7 @@ export class Supervisor {
 				continuity: contextContinuity({ events: this.events, tasks: this.store, latestUserId: () => this.main.recentQuoteIds()[0] }),
 				handoffCoach: createHandoffCoach({ models: this.models, events: this.events, tasks: this.store,
 					canRun: () => !this.disposed && this.inactivity.canRun(),
-					selected: () => this.coachSettings.state().enabled ? this.coachSettings.state().model : null }),
+					selected: () => this.coachSettings.state().model }),
 				taskState: () => rallyState(this.store, this.workers.streamingCount(), this.scheduler.limit, this.autoApprove),
 				scheduleState: () => this.schedules.context(),
 				capabilities,
@@ -245,12 +245,13 @@ export class Supervisor {
 				},
 			});
 			this.relay = new Relay(this.main, this.events, this.store);
-			this.coachSettings = new CoachStore(paths.home);
+			this.coachSettings = new CoachStore(paths.home, (previous, next) => this.coach?.settingsChanged(previous, next));
 			this.coach = new Coach({
 				canRun: () => this.inactivity.canRun(),
 				settings: () => this.coachSettings.state(), models: this.models, memory: this.memory, events: this.events, audit: this.audit, processes: this.processes, agentDir: paths.agentDir,
 				messages: () => this.main.state().messages, history: (since, until) => this.main.history(since, until),
 				lastUserAt: () => this.inactivity.state().lastUserAt, mainBusy: () => this.main.isBusy() || !this.main.canReceiveRelay(),
+				tryQuietHandoff: (windowDay, current, signal) => this.main.tryQuietHandoff(windowDay, current, signal),
 				tasks: () => this.store.list(), schedules: () => this.schedules.list(), capabilities,
 				deliverIdea: render => this.relay.idea(render), now: options.coachNow, random: options.coachRandom,
 			});

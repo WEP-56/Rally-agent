@@ -36,7 +36,7 @@ describe("handoff-only Coach and clean note", () => {
 	});
 	it("one bounded model call by default; optional indexed read adds exactly one call and cannot resurrect a withdrawal", async () => {
 		const provider = "handoff-note-test";
-		const h = await createHarness({provider,models:[{id:"note",contextWindow:32768,maxTokens:2048}]});
+		const h = await createHarness({provider,models:[{id:"note",contextWindow:32768,maxTokens:2048,reasoning:true}]});
 		const events = new EventLog(join(h.tempDir,"events-0001.jsonl"));
 		try {
 			const tasks = new TaskStore(events,h.tempDir,()=>{});
@@ -60,6 +60,16 @@ describe("handoff-only Coach and clean note", () => {
 			}]);
 			expect(await coach(fixture())).toBe(expected.document);
 			expect(scan).not.toHaveBeenCalled();
+			const chosenCoach = createHandoffCoach({ models, events, tasks, canRun: () => true,
+				selected: () => ({ provider, model: "note", thinkingLevel: "high" }) });
+			expect(models.levelsFor(provider, "note")).toContain("high");
+			h.setResponses([(_ctx, opts) => { expect(opts?.reasoning).toBe("high"); return answer; }]);
+			expect(await chosenCoach(fixture())).toBe(expected.document);
+			const missingCoach = createHandoffCoach({ models, events, tasks, canRun: () => true,
+				selected: () => ({ provider, model: "no-longer-configured", thinkingLevel: "off" }) });
+			h.setResponses([answer]);
+			await expect(missingCoach(fixture())).rejects.toThrow("HANDOFF_COACH_UNAVAILABLE");
+			expect(h.getPendingResponseCount()).toBe(1);
 			const lookup=fauxAssistantMessage(JSON.stringify({read:"#7"}));
 			h.setResponses([lookup,ctx=>{
 				const page=JSON.parse(getMessageText(ctx.messages.at(-1)));

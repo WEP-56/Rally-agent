@@ -6,7 +6,6 @@ import {
 	type AgentSession,
 	type AgentSessionEvent,
 	type ContinuityCompactionHost,
-	estimateTokens, sessionEntryToContextMessages, type SessionEntry,
 	SessionManager,
 	type ToolDefinition,
 } from "@rally/coding-agent";
@@ -47,16 +46,14 @@ const MAIN_TOOLS = ["read", "grep", "find", "ls"];
 const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "record_read", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
 const FRESH_HANDOFF_INTENT = new Set(["task_dispatch", "task_update", "schedule_create", "schedule_update", "task_approve", "task_resume", "task_steer", "task_answer", "task_cancel"]);
 const NEW_CONVERSATION_COMPACTIONS = 4;
+const QUIET_HANDOFF_COMPACTIONS = 5;
 const CHAT_PAGE_LIMIT = 40;
 const REPLY_TIMEOUT_MS = 30_000;
 const REPLY_UNKNOWN = "无法确认回复是否送达；请核对原聊天。Rally 不会重发这条回复。";
 const TURN_INTERRUPTED = "无法确认原任务是否已执行，请核对已有进展。跳过后可发送新指令，Rally 不会重跑原任务。";
 
-interface RouterUsage {
-	leaf: string | null; compactions: number; originalTokens: number;
-	attempt?: { compactions: number; originalTokens: number; retryAfter: number };
-}
-const emptyUsage = (): RouterUsage => ({ leaf: null, compactions: 0, originalTokens: 0 });
+const emptyUsage = () => ({ leaf: null as string | null, compactions: 0 });
+interface QuietHandoff { windowStart: number; stillEligible(): boolean }
 
 export interface MainAgentOptions {
 	resources?(): ResourceStore;
@@ -110,7 +107,8 @@ export class MainAgent {
 	private busy = false;
 	private loopFailed = false;
 	private usage = emptyUsage();
-	private autoPreparing = false;
+	// A model attempt consumes this quiet window, even across a crash, epoch change or chat reset.
+	private attemptedWindow?: number;
 	private usageWriteFailed = false;
 	private header: ChatHeaderState = { activity: null, showCompact: false, showNewConversation: false };
 	private localSubmissions = 0;
@@ -385,7 +383,6 @@ export class MainAgent {
 		this.inboxTimer.unref();
 		this.drainInbox();
 		void this.flushReplies().catch(error => console.error("Inbox reply persistence failed", error));
-		this.maybeHandoff();
 	}
 
 	state(): ChatState {
@@ -673,12 +670,12 @@ export class MainAgent {
 		}
 	}
 
-	/** Journal the cursor alongside both totals. A crash between Pi's append and this checkpoint
+	/** Journal the successful compaction count alongside the Pi cursor. A crash between Pi's append and this checkpoint
 	 * only needs the missing suffix; a rotation keeps the latest leaf ID in the new segment. */
 	private writeUsage() {
 		if (this.usageWriteFailed) return false;
 		try {
-			this.events.append("router_usage", { logicalId: this.conversation?.id ?? "main", epoch: this.execution?.epoch ?? 0, ...this.usage });
+			this.events.append("router_usage", { logicalId: this.conversation?.id ?? "main", epoch: this.execution?.epoch ?? 0, ...this.usage, attemptedWindow: this.attemptedWindow });
 			return true;
 		} catch (error) {
 			// Keep the existing writer. Never spend a model call without a durable attempt reservation.
@@ -696,7 +693,7 @@ export class MainAgent {
 		while (id && id !== this.usage.leaf) {
 			const entry = manager.getEntry(id);
 			if (!entry) throw Error("ROUTER_USAGE_MISSING_ENTRY");
-			addUsage(next, entry);
+			if (entry.type === "compaction") next.compactions++;
 			id = entry.parentId;
 		}
 		if (id !== this.usage.leaf) return this.recountUsage(manager); // cursor belonged to a different branch
@@ -706,12 +703,12 @@ export class MainAgent {
 
 	private recoverUsage(manager: SessionManager) {
 		const saved = this.events.latest("router_usage")?.data;
+		this.attemptedWindow = typeof saved?.attemptedWindow === "number" ? saved.attemptedWindow : undefined;
 		this.usage = emptyUsage();
 		if (saved && saved.logicalId === (this.conversation?.id ?? "main") && saved.epoch === (this.execution?.epoch ?? 0) &&
-			Number.isSafeInteger(saved.compactions) && Number(saved.compactions) >= 0 && Number.isSafeInteger(saved.originalTokens) && Number(saved.originalTokens) >= 0 &&
+			Number.isSafeInteger(saved.compactions) && Number(saved.compactions) >= 0 &&
 			(typeof saved.leaf === "string" && manager.getEntry(saved.leaf) || saved.leaf === null)) {
-			this.usage = { leaf: saved.leaf as string | null, compactions: Number(saved.compactions),
-				originalTokens: Number(saved.originalTokens), attempt: saved.attempt as RouterUsage["attempt"] };
+			this.usage = { leaf: saved.leaf as string | null, compactions: Number(saved.compactions) };
 			this.updateUsage(manager);
 			return;
 		}
@@ -727,38 +724,30 @@ export class MainAgent {
 		let segment = manager;
 		for (;;) {
 			for (const entry of segment.getBranch()) {
-				const key = entry.id + ":" + entry.timestamp;
-				if (!seen.has(key)) { seen.add(key); addUsage(this.usage, entry); }
+				if (entry.type === "compaction") seen.add(entry.id + ":" + entry.timestamp);
 			}
 			const h = segment.getHeader(), parent = h?.parentSession;
 			if (!h?.segmentCompactionId || !parent || dirname(parent) !== manager.getSessionDir() || extname(parent) !== ".jsonl" || files.has(parent) || !existsSync(parent)) break;
 			files.add(parent); segment = SessionManager.open(parent, manager.getSessionDir(), manager.getCwd());
 		}
+		this.usage.compactions = seen.size;
 		this.usage.leaf = manager.getLeafId();
 		this.writeUsage();
 	}
 
-	private maybeHandoff() {
-		const session = this.session;
-		if (!this.handoffCoach || !this.handoffRuntime || !this.model || !session?.isIdle || this.autoPreparing || this.usageWriteFailed ||
-			this.handoffAttempt || this.pausing || this.replacing || this.inboxTurn || this.localSubmissions ||
-			this.replying || this.inboxPaused || this.hasPendingInbox() || this.isBusy() || !this.canRun()) return;
-		const policy = session.settingsManager.getRouterHandoffSettings();
-		const { compactions, originalTokens, attempt } = this.usage;
-		if (!policy.enabled || compactions < policy.compactions && originalTokens < policy.originalTokens ||
-			attempt && (Date.now() < attempt.retryAfter || compactions === attempt.compactions && originalTokens === attempt.originalTokens)) return;
-		// Reserve the attempt before any model call. After a crash or failure, require both
-		// expiry and different work. The periodic availability check never retries in a loop.
-		const reservation = this.usage.attempt = { compactions, originalTokens, retryAfter: Date.now() + policy.cooldownMs };
-		if (!this.writeUsage()) return;
-		this.autoPreparing = true;
-		void this.handoff().catch(error => {
-			if (this.usage.attempt === reservation && !this.disposed && !this.pausing) {
-				this.usage.attempt = { ...reservation, retryAfter: Date.now() + policy.cooldownMs };
-				this.writeUsage();
-				console.warn("Silent Router handoff deferred:", error instanceof Error ? error.message : error);
-			}
-		}).finally(() => { this.autoPreparing = false; });
+	/** Called only by the shared Coach scheduler after memory maintenance. An idle poll alone
+	 * must never start a model call, including after a restart or a daytime compaction. */
+	async tryQuietHandoff(windowStart: number, stillEligible: () => boolean, signal?: AbortSignal): Promise<boolean> {
+		if (this.usage.compactions < QUIET_HANDOFF_COMPACTIONS || this.attemptedWindow === windowStart ||
+			this.usageWriteFailed || !this.session?.isIdle || this.handoffAttempt || this.inboxPaused ||
+			this.hasPendingInbox() || this.isBusy() || !this.canRun() || signal?.aborted || !stillEligible()) return false;
+		try {
+			await this.handoff(signal, { windowStart, stillEligible });
+			return true;
+		} catch (error) {
+			if (!signal?.aborted) console.warn("Silent Router handoff deferred:", error instanceof Error ? error.message : error);
+			return false;
+		}
 	}
 
 	/**
@@ -767,27 +756,27 @@ export class MainAgent {
 	 * BOTH the execution directory and its private seed; uncommitted directories are not candidates
 	 * for cold restore. No user message, Worker action, relay ACK or model inference is synthesized.
 	 */
-	async handoff(signal?: AbortSignal): Promise<void> {
+	async handoff(signal?: AbortSignal, quiet?: QuietHandoff): Promise<void> {
 		await this.start();
 		const old = this.session;
 		if (!old?.model || !this.handoffCoach || !this.handoffRuntime || this.handoffAttempt)
 			throw Error("ROUTER_HANDOFF_UNAVAILABLE");
-		const base = this.execution, asOfSeq = this.events.lastSeq(), leaf = old.sessionManager.getLeafId();
+		const base = this.execution, leaf = old.sessionManager.getLeafId();
+		const initialSeq = this.events.lastSeq();
 		const logicalId = this.conversation?.id ?? "main", baseEpoch = base?.epoch ?? 0;
 		const selection = old.model, thinking = old.thinkingLevel;
-		const revision = this.continuity?.currentRevision?.();
 		const runtime = this.handoffRuntime();
 		const abort = new AbortController();
 		const stop = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
-		const current = () => {
+		const ready = () => {
 			stop.throwIfAborted();
-			if (this.session !== old || this.execution !== base || this.events.lastSeq() !== asOfSeq ||
-				old.sessionManager.getLeafId() !== leaf || old.model !== selection || old.thinkingLevel !== thinking ||
-				this.continuity?.currentRevision?.() !== revision || this.disposed || this.pausing || !this.canRun() ||
-				this.isBusy() || !old.isIdle || this.autoPreparing && (this.inboxPaused || this.hasPendingInbox()) || this.replacing || this.inboxTurn || this.localSubmissions || this.replying)
+			if (this.session !== old || this.execution !== base || old.sessionManager.getLeafId() !== leaf ||
+				old.model !== selection || old.thinkingLevel !== thinking || this.disposed || this.pausing ||
+				!this.canRun() || this.isBusy() || !old.isIdle || this.replacing || this.inboxTurn || this.localSubmissions ||
+				this.replying || (quiet && (!quiet.stillEligible() || this.inboxPaused || this.hasPendingInbox())))
 				throw Error("ROUTER_HANDOFF_STALE_OR_BUSY");
 		};
-		current();
+		ready();
 		// A paired transcript alone isn't enough: an undelivered user input or an opaque extension
 		// message could still be staged in Pi. Only host-owned relay notices can be restaged by ID.
 		const pending = new Set<string>();
@@ -804,6 +793,23 @@ export class MainAgent {
 			const ids = relayIds(message.details);
 			return !ids.length || ids.some(id => !knownRelays.has(id));
 		})) throw Error("ROUTER_HANDOFF_INPUT_PENDING");
+		if (quiet) {
+			// Reserve only after the safety checks. A failed/crashed model call must wait for a
+			// new window; a busy Router that never started inference may still try later tonight.
+			if (this.usage.compactions < QUIET_HANDOFF_COMPACTIONS || this.attemptedWindow === quiet.windowStart)
+				throw Error("ROUTER_HANDOFF_NOT_DUE");
+			this.attemptedWindow = quiet.windowStart;
+			if (!this.writeUsage()) throw Error("ROUTER_HANDOFF_NOT_DURABLE");
+		}
+		// The reservation itself advances the host revision; fence all subsequent changes.
+		const asOfSeq = initialSeq + (quiet ? 1 : 0);
+		const revision = this.continuity?.currentRevision?.();
+		const current = () => {
+			ready();
+			if (this.events.lastSeq() !== asOfSeq || this.continuity?.currentRevision?.() !== revision)
+				throw Error("ROUTER_HANDOFF_STALE");
+		};
+		current();
 		const stopOnChange = this.events.onAppend(() => { if (!this.switching) abort.abort(Error("ROUTER_HANDOFF_STALE")); });
 		const handoff = async () => {
 			const executionId = randomUUID();
@@ -1478,15 +1484,6 @@ export class MainAgent {
 			}
 		}
 	}
-}
-
-/** Meter original, newly persisted Router conversation content, not provider requests, host
- * projections, handoff/summary text or copied segment entries. Pi's count is a local estimate. */
-function addUsage(usage: RouterUsage, entry: SessionEntry) {
-	if (entry.type === "compaction") { usage.compactions++; return; }
-	if (entry.type === "custom_message" ? entry.customType !== "rally-relay" :
-		entry.type !== "message" || !["user", "assistant", "toolResult", "bashExecution"].includes(entry.message.role)) return;
-	for (const message of sessionEntryToContextMessages(entry)) usage.originalTokens += estimateTokens(message);
 }
 
 function toolActivity(name: string): ChatActivity {

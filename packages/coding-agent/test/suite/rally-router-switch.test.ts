@@ -17,12 +17,12 @@ import { createHarness, getMessageText } from "./harness.ts";
 const clean: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close(); vi.unstubAllEnvs(); });
 
-async function host(withRelay = false, handoff?: { enabled?: boolean; compactions?: number; originalTokens?: number; cooldownMs?: number }) {
+async function host(withRelay = false, oldHandoff?: Record<string, unknown>) {
 	vi.stubEnv("PI_OFFLINE","1");
 	const provider = "router-switch-test", harness = await createHarness({provider,models:[{id:"mock",contextWindow:32768,maxTokens:2048}]});
 	clean.push(() => harness.cleanup());
 	const paths = resolveRallyPaths(join(harness.tempDir,"rally")); ensureRallyDirs(paths);
-	writeFileSync(join(paths.agentDir,"settings.json"), JSON.stringify({compaction:{enabled:false,handoff},retry:{enabled:false}}));
+	writeFileSync(join(paths.agentDir,"settings.json"), JSON.stringify({compaction:{enabled:false,handoff:oldHandoff},retry:{enabled:false}}));
 	const models = new ModelStore(paths.modelsFile);
 	await models.save([{id:provider,name:"Offline",protocol:"messages",baseUrl:"http://localhost:0",apiKey:"faux",models:[defaultModel("mock")]}]);
 	(await models.whenReady())!.registerProvider(provider,{api:harness.faux.api,apiKey:"fixture",baseUrl:"http://localhost:0",models:harness.models.map(m=>({...m,type:"chat" as const}))});
@@ -149,98 +149,126 @@ it("keeps a user-initiated stop effective during candidate generation",async()=>
 	expect(main.state().inboxPaused).toBe(true);expect(events.ofKind("router_handoff")).toHaveLength(0);
 });
 
-it("switches on the fifth actual successful compaction across physical rotations and restart; initializes a clean execution", async()=>{
+// Persist Pi entries without the callback to exercise the same suffix recovery as a process crash.
+async function appendCompactionsAndRestart(h: Awaited<ReturnType<typeof host>>, count: number) {
+	const manager = h.session().sessionManager;
+	for (let i = 0; i < count; i++) manager.appendCompaction("committed summary " + i, null, 80);
+	await h.reopen();
+}
+
+it("counts actual committed compactions across physical rotations and a restart, but only the shared quiet scheduler can switch", async () => {
 	const h = await host();
 	const before = h.session().sessionManager.getSessionId();
-	for (let n=1;n<=5;n++) {
-		await h.send("work-"+n, "PRIVATE_OLD_REPLY_"+n);
-		h.harness.setResponses([ctx=>{
-			const page=JSON.parse(getMessageText(ctx.messages.findLast(m=>m.role==="user")));
-			return fauxAssistantMessage(JSON.stringify({sections:{focus:[{text:"PRIVATE_OLD_SUMMARY_"+n,refs:page.required.map((s:{ref:string})=>s.ref)}],requirements:[],state:[],decisions:[],open:[],lookup:[]}}));
-		}, ...(n===5 ? [fauxAssistantMessage(JSON.stringify({document:"KEEP_GOAL; only the working note."}))] : [])]);
-		expect(await h.main.reset()).toBe(true);
-		if(n<5) expect(h.events.ofKind("router_handoff")).toHaveLength(0);
-		if(n===3) await h.reopen();
+	for (let n = 1; n <= 5; n++) {
+		await h.send("work-" + n, "PRIVATE_OLD_REPLY_" + n);
+		h.harness.setResponses([ctx => {
+			const page = JSON.parse(getMessageText(ctx.messages.findLast(m => m.role === "user")));
+			return fauxAssistantMessage(JSON.stringify({ sections: { focus: [{ text: "PRIVATE_OLD_SUMMARY_" + n, refs: page.required.map((s: { ref: string }) => s.ref) }], requirements: [], state: [], decisions: [], open: [], lookup: [] } }));
+		}]);
+		if (n === 2) {
+			// Drive Pi's real automatic threshold path without consuming a genuine model window.
+			const pi = h.session() as unknown as { _runAutoCompaction(reason: "threshold", willRetry: boolean): Promise<boolean> };
+			await pi._runAutoCompaction("threshold", false);
+		} else {
+			expect(await h.main.reset()).toBe(true);
+		}
+		expect(h.events.latest("router_usage")?.data.compactions).toBe(n);
+		if (n === 3) await h.reopen();
+		if (n === 4) {
+			await h.send("do not count a bad candidate", "ack");
+			h.harness.setResponses([fauxAssistantMessage("invalid summary")]);
+			expect(await h.main.reset()).toBe(false);
+			expect(h.events.latest("router_usage")?.data.compactions).toBe(4);
+			expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+		}
 	}
-	await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
-	expect(h.coach).toHaveBeenCalledOnce();
 	expect(h.events.ofKind("segment_rotated").length).toBeGreaterThanOrEqual(5);
+	h.main.available();
+	expect(await h.main.tryQuietHandoff(100, () => false)).toBe(false);
+	expect(h.coach).not.toHaveBeenCalled();
+	h.coach.mockResolvedValueOnce("KEEP_GOAL; only the working note.");
+	expect(await h.main.tryQuietHandoff(100, () => true)).toBe(true);
+	expect(h.coach).toHaveBeenCalledOnce();
+	expect(h.events.ofKind("router_handoff")).toHaveLength(1);
 	expect(h.session().sessionManager.getSessionId()).not.toBe(before);
-	expect(h.coach.mock.calls[0][0].messages.some(m=>m.role==="compactionSummary")).toBe(true);
-	await h.send("NEW_TURN", "NEXT", text=>{
-		expect(text).toContain("KEEP_GOAL");expect(text).toContain("FRESH_LONG_TERM_MEMORY");
+	expect(h.coach.mock.calls[0][0].messages.some(m => m.role === "compactionSummary")).toBe(true);
+	await h.send("NEW_TURN", "NEXT", text => {
+		expect(text).toContain("KEEP_GOAL"); expect(text).toContain("FRESH_LONG_TERM_MEMORY");
 		expect(text).not.toMatch(/PRIVATE_OLD_(?:SUMMARY|REPLY)|work-[1-5]/);
 	});
-	const usage=h.events.latest("router_usage")!.data;
-	expect(usage).toMatchObject({epoch:1,compactions:0});expect(usage.originalTokens).toBeLessThan(100);
-});
-
-it("uses newly admitted tokens (not full provider inputs); persists the failed attempt and requires both cooldown and additional work",async()=>{
-	const h=await host(false,{originalTokens:30,cooldownMs:60000});
-	h.coach.mockRejectedValueOnce(Error("offline fixture failure")).mockResolvedValue("retry note");
-	await h.send("BIG_PLAIN".repeat(42),"ok");
-	await vi.waitFor(()=>expect(h.coach).toHaveBeenCalledTimes(1));
-	expect(h.events.ofKind("router_handoff")).toHaveLength(0);
-	const saved=h.events.latest("router_usage")!.data;expect(saved.compactions).toBe(0);
-	// Restart on the same disk: the original writer is retained, and the unchanged attempt cannot loop.
-	await h.reopen();
-	h.main.available();expect(h.coach).toHaveBeenCalledTimes(1);
-	const expired=vi.spyOn(Date,"now").mockReturnValue(Number((saved.attempt as {retryAfter:number}).retryAfter)+1);
-	try { h.main.available(); await new Promise(r=>setImmediate(r)); expect(h.coach).toHaveBeenCalledTimes(1); } finally {expired.mockRestore();}
-	await h.send("new progress while cooling", "still old writer");
-	expect(h.coach).toHaveBeenCalledTimes(1);
-	const after=h.events.latest("router_usage")!.data;
-	expect(Number(after.originalTokens)-Number(saved.originalTokens)).toBeLessThan(50);
-	const time=vi.spyOn(Date,"now").mockReturnValue(Number((after.attempt as {retryAfter:number}).retryAfter)+1);
-	try {
-		h.main.available();
-		await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
-		expect(h.coach).toHaveBeenCalledTimes(2);
-		for(let n=0;n<3;n++)h.main.available();
-		expect(h.coach).toHaveBeenCalledTimes(2);
-	} finally {time.mockRestore();}
-});
-
-it("catches committed Pi entries written after the last journal cursor, once, when the process restarts",async()=>{
-	const h=await host(false,{originalTokens:50});
-	h.coach.mockResolvedValue("catch-up note");
-	await h.send("small","ack");
-	const prior=h.events.latest("router_usage")!.data;
-	const manager=h.session().sessionManager;
-	manager.appendMessage({role:"user",content:"q".repeat(500),timestamp:Date.now()});
-	// Simulate process exit after Pi persisted the original but before an agent_settled callback.
-	await h.reopen(); await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
+	expect(h.events.latest("router_usage")?.data).toMatchObject({ epoch: 1, compactions: 0, attemptedWindow: 100 });
+	// Even five additional compactions in the new execution cannot rotate it again tonight.
+	await appendCompactionsAndRestart(h, 5);
+	expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
 	expect(h.coach).toHaveBeenCalledOnce();
-	const totals=h.events.ofKind("router_usage").filter(e=>e.data.epoch===0).at(-1)!.data;
-	expect(totals.originalTokens).toBe(Number(prior.originalTokens)+125);
-	await h.reopen();h.main.available();expect(h.coach).toHaveBeenCalledOnce();
 });
 
-it("does not launch a Coach if the attempt cannot be journaled, and keeps serving user input",async()=>{
-	const h=await host(false,{originalTokens:8});
-	const append=h.events.append.bind(h.events);
-	const writer=vi.spyOn(h.events,"append").mockImplementation((kind,data)=>{
-		if(kind==="router_usage" && data.attempt) throw Error("fixture storage unavailable");
-		return append(kind,data);
+it("ignores obsolete token and count thresholds, including legacy journal fields; mere input volume never qualifies", async () => {
+	const h = await host(false, { originalTokens: 8, compactions: 1 });
+	await h.send("small", "ack");
+	const saved = h.events.latest("router_usage")!.data;
+	h.events.append("router_usage", { ...saved, compactions: 2, originalTokens: 1_000_000, attempt: { originalTokens: 1_000_000, compactions: 2, retryAfter: 0 } });
+	h.session().sessionManager.appendMessage({ role: "user", content: "raw".repeat(710_000), timestamp: Date.now() });
+	await h.reopen();
+	expect(h.events.latest("router_usage")?.data).toMatchObject({ compactions: 2 });
+	expect(h.events.latest("router_usage")?.data).not.toHaveProperty("originalTokens");
+	expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+	expect(h.coach).not.toHaveBeenCalled();
+});
+
+it("retains more than ten daytime compactions and defers failed inference until the next window even across restarts", async () => {
+	const h = await host();
+	await h.send("old work", "ack");
+	await appendCompactionsAndRestart(h, 11);
+	expect(h.events.latest("router_usage")?.data.compactions).toBe(11);
+	for (let i = 0; i < 3; i++) { h.main.available(); expect(await h.main.tryQuietHandoff(100, () => false)).toBe(false); }
+	expect(h.coach).not.toHaveBeenCalled();
+	h.coach.mockRejectedValueOnce(Error("offline fixture failure")).mockResolvedValueOnce("retry note");
+	expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+	await h.reopen();
+	await h.send("additional progress", "same writer");
+	expect(h.events.latest("router_usage")?.data.compactions).toBe(11);
+	expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+	expect(h.coach).toHaveBeenCalledOnce();
+	expect(h.events.ofKind("router_handoff")).toHaveLength(0);
+	expect(await h.main.tryQuietHandoff(200, () => true)).toBe(true);
+	expect(h.coach).toHaveBeenCalledTimes(2);
+});
+
+it("rechecks the live window/setting before committing, even without a new host event", async () => {
+	const h = await host();
+	await h.send("old work", "ack");
+	await appendCompactionsAndRestart(h, 5);
+	const old = h.session(), entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+	let eligible = true;
+	h.coach.mockImplementationOnce(async () => { entered.resolve(); await finish.promise; return "too late"; });
+	const attempt = h.main.tryQuietHandoff(100, () => eligible);
+	await entered.promise;
+	eligible = false; finish.resolve();
+	expect(await attempt).toBe(false);
+	expect(h.session()).toBe(old); expect(h.events.ofKind("router_handoff")).toHaveLength(0);
+	expect(h.events.latest("router_usage")?.data.compactions).toBe(5);
+	expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+	expect(h.coach).toHaveBeenCalledOnce();
+});
+
+it("does not launch a Coach if the window cannot be journaled, and keeps serving user input", async () => {
+	const h = await host();
+	await h.send("work", "ack");
+	await appendCompactionsAndRestart(h, 5);
+	const append = h.events.append.bind(h.events);
+	const writer = vi.spyOn(h.events, "append").mockImplementation((kind, data) => {
+		if (kind === "router_usage" && data.attemptedWindow === 100) throw Error("fixture storage unavailable");
+		return append(kind, data);
 	});
 	try {
-		await h.send("qualifies for automatic handoff","still old writer");
-		h.main.available();h.main.available();
-		await h.send("continue","ack");
+		expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+		expect(await h.main.tryQuietHandoff(100, () => true)).toBe(false);
+		await h.send("continue", "ack");
 		expect(h.coach).not.toHaveBeenCalled();
 		expect(h.events.ofKind("router_handoff")).toHaveLength(0);
-		expect(writer.mock.calls.filter(([kind,data])=>kind==="router_usage" && data.attempt)).toHaveLength(1);
-	} finally {writer.mockRestore();}
-});
-
-it("restores a fifth compaction committed before its callback without counting old compactions or seed twice",async()=>{
-	const h=await host();h.coach.mockResolvedValue("recovered");
-	await h.send("old work","ack");
-	const manager=h.session().sessionManager;
-	for (let n=0;n<5;n++) manager.appendCompaction("past summary "+n,null,80);
-	await h.reopen();await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
-	expect(h.events.ofKind("router_usage").filter(e=>e.data.epoch===0).at(-1)?.data.compactions).toBe(5);
-	await h.reopen();h.main.available();expect(h.coach).toHaveBeenCalledOnce();
+		expect(writer.mock.calls.filter(([kind, data]) => kind === "router_usage" && data.attemptedWindow === 100)).toHaveLength(1);
+	} finally { writer.mockRestore(); }
 });
 
 it("actual next Router request keeps the normal system, live memory and tools, not old tool output, prior replies or a chat tail",async()=>{

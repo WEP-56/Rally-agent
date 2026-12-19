@@ -46,6 +46,7 @@ export interface CoachOptions {
 	/** User activity survives main-conversation resets. */
 	lastUserAt(): number;
 	mainBusy(): boolean;
+	tryQuietHandoff(windowDay: number, current: () => boolean, signal: AbortSignal): Promise<boolean>;
 	tasks(): Task[];
 	schedules(): ScheduledTask[];
 	capabilities(): Promise<string>;
@@ -64,6 +65,7 @@ export class Coach {
 	private readonly random: () => number;
 	private timer?: ReturnType<typeof setInterval>;
 	private running?: Promise<void>;
+	private handoffAbort?: AbortController;
 	private session?: AgentSession;
 	private disposed = false;
 	private interrupted = false;
@@ -81,6 +83,7 @@ export class Coach {
 
 	async dispose(): Promise<void> {
 		this.disposed = true;
+		this.handoffAbort?.abort();
 		clearInterval(this.timer);
 		if (this.session) await closeRoleSession(this.session);
 		await this.running;
@@ -90,8 +93,19 @@ export class Coach {
 	async interrupt(): Promise<void> {
 		if (!this.running) return;
 		this.interrupted = true;
+		// A handoff only prepares a private candidate, not notebook edits. Fence it
+		// immediately; a slow provider must never hold a new user turn hostage.
+		if (this.handoffAbort) { this.handoffAbort.abort(); return; }
 		if (this.session) await closeRoleSession(this.session);
 		await this.running;
+	}
+
+	/** A saved policy change can invalidate a candidate even if changed back before the response. */
+	settingsChanged(previous: CoachSettings, next: CoachSettings): void {
+		if (!next.autoHandoff || previous.quietStart !== next.quietStart || previous.quietEnd !== next.quietEnd ||
+			(!previous.enabled && next.enabled) || previous.model?.provider !== next.model?.provider ||
+			previous.model?.model !== next.model?.model || previous.model?.thinkingLevel !== next.model?.thinkingLevel)
+			this.handoffAbort?.abort();
 	}
 
 	/** One scheduling decision. Safe to call at any time; overlapping calls share the active run. */
@@ -104,21 +118,42 @@ export class Coach {
 
 	private async decide(): Promise<void> {
 		const settings = this.options.settings();
-		if (this.disposed || !settings.enabled || !settings.model) return;
+		if (this.disposed || this.options.mainBusy() || (!settings.enabled && !settings.autoHandoff)) return;
 		const now = this.now();
-		const lastUserAt = this.options.lastUserAt();
-		if (this.options.mainBusy() || now - lastUserAt < SETTLE) return;
-		const quiet = inWindow(now, settings.quietStart, settings.quietEnd);
-		const lastMemory = this.lastRun("memory")?.at ?? 0;
-		if ((quiet && lastMemory < windowStart(now, settings.quietStart)) || now - lastMemory > DAY) {
-			await this.memoryRun(now);
-			const lines = conversationLines(this.options.messages());
-			if (!this.disposed && !this.interrupted && !this.options.mainBusy() && this.options.settings().enabled && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
-			return;
+		const quiet = quietWindow(now, settings.quietStart, settings.quietEnd);
+		if (settings.enabled && settings.model) {
+			const settled = now - this.options.lastUserAt() >= SETTLE;
+			const lastMemory = this.lastRun("memory")?.at ?? 0;
+			if ((quiet && lastMemory < quiet.start) || now - lastMemory > DAY) {
+				if (!settled) return; // Memory is due: do not let a handoff race its idle delay.
+				await this.memoryRun(now); // Includes a normal skip, or completed rollback on failure.
+				const lines = conversationLines(this.options.messages());
+				if (!this.disposed && !this.interrupted && !this.options.mainBusy() && this.options.settings().enabled && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
+			} else if (settled && !quiet && settings.ideasPerDay === 2 && now - (this.lastRun("idea")?.at ?? 0) > 4 * HOUR && this.random() < 1 / 240) {
+				const lines = conversationLines(this.options.messages());
+				if (this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
+			}
 		}
-		// The second idea of the day lands at an unplanned daytime moment, about four hours apart on average.
-		const lines = conversationLines(this.options.messages());
-		if (settings.ideasPerDay === 2 && !quiet && now - (this.lastRun("idea")?.at ?? 0) > 4 * HOUR && this.random() < 1 / 240 && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
+		// Exactly one scheduler owns all three maintenance jobs. Re-read after awaiting
+		// memory/ideas: an input, window boundary or policy edit may have intervened.
+		const latest = this.options.settings();
+		const window = quietWindow(this.now(), latest.quietStart, latest.quietEnd);
+		if (!window || !latest.autoHandoff || this.disposed || this.interrupted || this.options.mainBusy() ||
+			(latest.enabled && latest.model && (this.lastRun("memory")?.at ?? 0) < window.start)) return;
+		const abort = new AbortController();
+		this.handoffAbort = abort;
+		const end = setTimeout(() => abort.abort(), Math.max(0, window.end - this.now()));
+		try {
+			const current = () => {
+				const policy = this.options.settings();
+				return !abort.signal.aborted && !this.disposed && !this.interrupted && this.options.canRun?.() !== false &&
+					policy.autoHandoff && policy.quietStart === latest.quietStart && policy.quietEnd === latest.quietEnd &&
+					quietWindow(this.now(), policy.quietStart, policy.quietEnd)?.start === window.start;
+			};
+			// Moving the configured opening by a few minutes is not a new maintenance night.
+			const windowDay = new Date(window.start).setHours(0, 0, 0, 0);
+			await this.options.tryQuietHandoff(windowDay, current, abort.signal);
+		} finally { clearTimeout(end); this.handoffAbort = undefined; }
 	}
 
 	private lastRun(kind: "memory" | "idea") {
@@ -143,21 +178,23 @@ export class Coach {
 	private async memoryRun(now: number): Promise<void> {
 		const { memory, events } = this.options;
 		const since = now - DAY;
-		const lines = conversationLines(this.options.history(since, now));
-		const range = { inputSince: since, inputUntil: now, messageCount: lines.length };
-		if (!lines.some(line => line.role === "user")) { events.append("coach_run", { kind: "memory", result: "skipped", ...range }); return; }
-		// Review the complete rolling window, including overlap with a previous pass. A prior
-		// success may have covered only one conversation; it is not a global history cursor.
-		const batches: string[][] = [[]];
-		let size = 0;
-		for (const row of transcriptRows(lines, since, now)) {
-			if (size + row.length + 1 > TRANSCRIPT_CHARS && batches.at(-1)!.length) { batches.push([]); size = 0; }
-			batches.at(-1)!.push(row); size += row.length + 1;
-		}
-		const backup = memory.backup(now);
-		const summaries: string[] = [];
+		const range = { inputSince: since, inputUntil: now, messageCount: 0 };
 		const batchUsage: ReturnType<AgentSession["getSessionStats"]>[] = [];
+		let backup: string | undefined;
 		try {
+			const lines = conversationLines(this.options.history(since, now));
+			range.messageCount = lines.length;
+			if (!lines.some(line => line.role === "user")) { events.append("coach_run", { kind: "memory", result: "skipped", ...range }); return; }
+			// Review the complete rolling window, including overlap with a previous pass. A prior
+			// success may have covered only one conversation; it is not a global history cursor.
+			const batches: string[][] = [[]];
+			let size = 0;
+			for (const row of transcriptRows(lines, since, now)) {
+				if (size + row.length + 1 > TRANSCRIPT_CHARS && batches.at(-1)!.length) { batches.push([]); size = 0; }
+				batches.at(-1)!.push(row); size += row.length + 1;
+			}
+			backup = memory.backup(now);
+			const summaries: string[] = [];
 			const scheduleChanges = [];
 			for (const event of events.scan({ kinds: ["schedule_changed"], sinceAt: since + 1, reverse: true })) {
 				const plan = event.data.schedule as ScheduledTask | undefined;
@@ -191,7 +228,7 @@ export class Coach {
 			events.append("memory_changed", { actor: "coach" });
 			events.append("coach_run", { kind: "memory", result: "ok", startedAt: now, endedAt: this.now(), ...range, model: this.options.settings().model, usage: memoryUsage(batchUsage), summary: clipText(summary, 8000) });
 		} catch (error) {
-			memory.restore(backup);
+			if (backup !== undefined) memory.restore(backup);
 			events.append("coach_run", { kind: "memory", result: "failed", startedAt: now, endedAt: this.now(), ...range, model: this.options.settings().model, usage: memoryUsage(batchUsage), error: String(error).slice(0, 500) });
 		}
 	}
@@ -320,14 +357,22 @@ function ideaMessage(relayId: string, payload: object): string {
 }
 
 function minutes(time: string): number { return Number(time.slice(0, 2)) * 60 + Number(time.slice(3)); }
-function inWindow(now: number, start: string, end: string): boolean {
-	const date = new Date(now); const at = date.getHours() * 60 + date.getMinutes();
-	return minutes(start) < minutes(end) ? at >= minutes(start) && at < minutes(end) : at >= minutes(start) || at < minutes(end);
-}
-/** Most recent local occurrence of HH:mm at or before now. */
-function windowStart(now: number, start: string): number {
-	const at = new Date(now).setHours(Number(start.slice(0, 2)), Number(start.slice(3)), 0, 0);
-	return at <= now ? at : at - DAY;
+/** Both jobs use the same half-open local window. Calendar dates, rather than
+ * subtracting 24 hours, keep its identity stable across midnight and DST. */
+function quietWindow(now: number, start: string, end: string): { start: number; end: number } | undefined {
+	const from = minutes(start), to = minutes(end);
+	const opening = new Date(now), closing = new Date(now);
+	const at = opening.getHours() * 60 + opening.getMinutes();
+	if (from < to ? at < from || at >= to : at >= to && at < from) return;
+	if (from > to) {
+		if (at < to) opening.setDate(opening.getDate() - 1);
+		else closing.setDate(closing.getDate() + 1);
+	}
+	const startAt = opening.setHours(Math.floor(from / 60), from % 60, 0, 0);
+	const endAt = closing.setHours(Math.floor(to / 60), to % 60, 0, 0);
+	// Local clocks can skip or repeat an hour. Never reserve a window whose
+	// normalized opening is still ahead or whose first local closing has passed.
+	return startAt <= now && now < endAt ? { start: startAt, end: endAt } : undefined;
 }
 function stamp(at: number): string { return new Date(at).toLocaleString("sv-SE", { hour12: false }).slice(0, 16); }
 function clock(now: number): string { return `Current time: ${stamp(now)} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`; }

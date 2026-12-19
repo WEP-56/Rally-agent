@@ -76,8 +76,11 @@ export function createHandoffCoach(options: { models: ModelStore; events: EventL
 		current();
 		const runtime = await options.models.whenReady();
 		const selected = options.selected?.();
-		const model = (selected ? options.models.resolve(selected.provider, selected.model) : undefined) ?? options.models.selection()?.model;
+		const main = selected ? null : options.models.selection();
+		const model = selected ? options.models.resolve(selected.provider, selected.model) : main?.model;
 		if (!runtime || !model) throw Error("HANDOFF_COACH_UNAVAILABLE");
+		const level = selected?.thinkingLevel ?? main?.thinkingLevel ?? "off";
+		const reasoning = level !== "off" && options.models.levelsFor(model.provider, model.id).includes(level) ? level : undefined;
 		// Native Codex cannot cap this request, even if its configured model metadata says otherwise.
 		if (model.api === "openai-codex-responses") throw Error("HANDOFF_BUDGET: Native Codex has no hard output limit; choose a different Coach model");
 		const window = Math.min(model.contextWindow, CALL_TOKENS);
@@ -101,7 +104,7 @@ export function createHandoffCoach(options: { models: ModelStore; events: EventL
 			] });
 			const projected = estimateRequestInput(context.messages, model);
 			if (projected + maxTokens + 128 > window) throw Error("HANDOFF_BUDGET: Coach request too large");
-			const response = await runtime.completeSimple(model, context, { maxTokens, maxRetries: 0, signal, cacheRetention: "none",
+			const response = await runtime.completeSimple(model, context, { maxTokens, maxRetries: 0, reasoning, signal, cacheRetention: "none",
 				onPayload(payload, routed) {
 					current();
 					const output = providerOutputLimit(payload) ?? routed.maxTokens;

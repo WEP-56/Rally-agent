@@ -30,6 +30,8 @@ const marker = "CURRENT_HANDOFF_ONLY";
 const memory = "独立长期记忆：用户偏好先核实回执。";
 const taskState = "宿主最新运行态：已有任务，勿重复派发。";
 const legacyView = "PHASE6_SAVED_CHECKPOINT：继续只整理草稿。";
+const quietWindow = new Date(2026, 11, 19).getTime();
+const nextQuietWindow = new Date(2026, 11, 20).getTime();
 const source = { platform: "qq", appId: "fixture", chatId: "fixture-owner", messageId: "fixture-im" };
 const receiptPath = home => join(home, "fake-im-accepted");
 
@@ -53,7 +55,7 @@ async function child(mode, home) {
 	// so no finally, pause or dispose path can turn the fixture into a graceful restart.
 	class CrashLog extends EventLog {
 		append(kind, data) {
-			if (kind === "router_handoff" && mode === "crash-before") checkpoint(data, "before");
+			if (kind === "router_handoff" && (mode === "crash-before" || mode === "quiet-crash")) checkpoint(data, "before");
 			const event = super.append(kind, data);
 			if (kind === "router_handoff" && mode === "crash-after") checkpoint(data, "after");
 			return event;
@@ -126,7 +128,43 @@ async function child(mode, home) {
 	const row = value => main.state().messages.find(line => line.role === "user" && line.text === value);
 	try {
 		await main.start();
-		if (mode === "resume-legacy") {
+		if (mode === "quiet-crash") {
+			await main.newConversation();
+			for (let round = 1; round <= 5; round++) {
+				const input = "白天离线回合 " + round;
+				faux.setResponses([fauxAssistantMessage("本轮完成")]);
+				await main.send(input);
+				await waitFor(() => row(input)?.delivery.status === "done");
+				faux.setResponses([fauxAssistantMessage(JSON.stringify({ sections: {
+					focus: [{ text: "常规压缩 " + round, refs: [] }],
+					requirements: [], state: [], decisions: [], open: [], lookup: [],
+				} }))]);
+				assert.equal(await main.reset(), true, main.state().notice);
+			}
+			assert.equal(events.latest("router_usage").data.compactions, 5);
+			assert.equal(events.ofKind("router_handoff").length, 0);
+			faux.setResponses([fauxAssistantMessage(JSON.stringify({ document: "静默前已保留当前工作。" }))]);
+			await main.tryQuietHandoff(quietWindow, () => true);
+			assert.fail("expected SIGKILL after reserving the window, before committing");
+		} else if (mode === "quiet-resume") {
+			assert.equal(events.ofKind("router_handoff").length, 0);
+			assert.equal(events.latest("router_usage").data.compactions, 5);
+			assert.equal(events.latest("router_usage").data.attemptedWindow, quietWindow);
+			const before = main.state();
+			let calls = 0;
+			faux.setResponses([() => {
+				calls++;
+				return fauxAssistantMessage(JSON.stringify({ document: "仍只保留当前工作。" }));
+			}]);
+			// The opening time is the previous local date even after midnight.
+			assert.equal(await main.tryQuietHandoff(quietWindow, () => true), false);
+			assert.equal(calls, 0, "a process crash cannot start another paid attempt in the same window");
+			assert.equal(await main.tryQuietHandoff(nextQuietWindow, () => true), true);
+			assert.equal(calls, 1);
+			assert.equal(events.ofKind("router_handoff").length, 1);
+			assert.equal(main.state().conversation.id, before.conversation.id);
+			assert.deepEqual(main.state().messages, before.messages, "automatic maintenance has no visible transcript entries");
+		} else if (mode === "resume-legacy") {
 			assert.equal(main.state().conversation.id, legacyLogical);
 			assert.equal(main.quote({ id: "#1" }).text, original);
 			let calls = 0;
@@ -298,5 +336,33 @@ if (process.argv[2] !== "child") {
 			const [code, signal] = await once(proc, "exit");
 			assert.equal(code, 0, signal);
 		} finally { rmSync(home, { recursive: true, force: true }); }
+	});
+}
+
+if (process.argv[2] !== "child") {
+	test("SIGKILL during quiet handoff cannot spend another attempt in the same cross-midnight window", { timeout: 30_000, skip: process.platform === "win32" }, async () => {
+		const home = mkdtempSync(join(tmpdir(), "rally-quiet-window-kill-"));
+		const run = mode => fork(fileURLToPath(import.meta.url), ["child", mode, home], { execArgv: ["--conditions=source"] });
+		const children = [];
+		try {
+			const first = run("quiet-crash"); children.push(first);
+			const exit = once(first, "exit");
+			const reserved = await Promise.race([once(first, "message").then(([message]) => message),
+				exit.then(([code, signal]) => assert.fail(`reserve child exited early: ${code ?? signal}`))]);
+			assert.equal(reserved.boundary, "before");
+			first.kill("SIGKILL");
+			assert.equal((await exit)[1], "SIGKILL");
+			const resumed = run("quiet-resume"); children.push(resumed);
+			assert.equal((await once(resumed, "exit"))[0], 0);
+		} finally {
+			await Promise.all(children.map(async child => {
+				if (child.exitCode === null && child.signalCode === null) {
+					const exit = once(child, "exit");
+					child.kill("SIGKILL");
+					await exit;
+				}
+			}));
+			rmSync(home, { recursive: true, force: true });
+		}
 	});
 }

@@ -879,13 +879,6 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
-	getRouterHandoffSettings() {
-		const setting = this.settings.compaction?.handoff;
-		const positive = (n: number | undefined, fallback: number) => Number.isSafeInteger(n) && n! > 0 ? n! : fallback;
-		return { enabled: setting?.enabled !== false, compactions: positive(setting?.compactions, 5),
-			originalTokens: positive(setting?.originalTokens, 500_000), cooldownMs: positive(setting?.cooldownMs, 300_000) };
-	}
-
 	getContinuityCompactionBudget(): { summary: number; index: number } | undefined {
 		const value = this.settings.compaction?.continuityBudget;
 		return value && Number.isSafeInteger(value.summary) && Number.isSafeInteger(value.index) &&
