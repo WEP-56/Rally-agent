@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { Type } from "typebox";
 import { fauxAssistantMessage, registerFauxProvider } from "@rally/ai/compat";
+import { getCurrentTools } from "@rally/ai";
+import { SessionManager } from "@rally/coding-agent";
 import { ModelStore } from "../../src/main/model-store.ts";
 import { ensureRallyDirs, resolveRallyPaths } from "../../src/main/paths.ts";
-import { contextContinuity } from "../../src/main/supervisor/context-coach.ts";
+import { contextContinuity, createHandoffCoach } from "../../src/main/supervisor/context-coach.ts";
 import { EventLog } from "../../src/main/supervisor/event-log.ts";
 import { chatEvidence, readRecord } from "../../src/main/supervisor/record-evidence.ts";
 import { TaskSnapshot } from "../../src/main/supervisor/task-snapshot.ts";
@@ -22,7 +26,10 @@ const original = "只整理草稿，请勿发布。";
 const processed = "另一个已经处理的请求";
 const queued = "等会儿复核草稿";
 const cancelled = "撤回测试，不得进入模型";
-const marker = "CHECKPOINT_REBUILT_FROM_SOURCE";
+const marker = "CURRENT_HANDOFF_ONLY";
+const memory = "独立长期记忆：用户偏好先核实回执。";
+const taskState = "宿主最新运行态：已有任务，勿重复派发。";
+const legacyView = "PHASE6_SAVED_CHECKPOINT：继续只整理草稿。";
 const source = { platform: "qq", appId: "fixture", chatId: "fixture-owner", messageId: "fixture-im" };
 const receiptPath = home => join(home, "fake-im-accepted");
 
@@ -70,6 +77,32 @@ async function child(mode, home) {
 		models: faux.models.map(model => ({ ...model, type: "chat" })) });
 	models.setActive({ provider, model: "main", thinkingLevel: "off" });
 
+	let legacyLogical;
+	if (mode === "resume-legacy") {
+		legacyLogical = randomUUID();
+		const executionId = randomUUID(), snapshotId = "phase6-verified-snapshot";
+		events.append("chat_reset", { conversationId: legacyLogical });
+		events.append("chat_message", { n: 1, role: "user", text: original, delivery: { status: "done" } });
+		const originalRef = chatEvidence(events, "#1", true).ref;
+		const asOfSeq = events.lastSeq();
+		const manager = SessionManager.create(paths.mainCwd, join(paths.sessionsMainDir, legacyLogical, ".routers", executionId));
+		// Phase 6 persisted the generated view verbatim, alongside a schema-1 document
+		// and digest. Opening this seed must not invoke the removed renderer or Coach.
+		const document = {
+			header: { schema: 1, logicalId: legacyLogical, baseEpoch: 0, snapshotId, asOfSeq, coveredSince: 0, revision: "rally:" + asOfSeq + ":[]" },
+			sourceMap: { r1: originalRef },
+			semantic: { focus: [{ text: "草稿", refs: ["r1"] }], requirements: [], state: [], decisions: [], open: [], lookup: [] },
+			originals: [{ ref: "r1", text: original }],
+			runtime: { tasks: [], gates: [], operations: [], jobs: [], schedules: [], inbox: [], relays: [] },
+			gaps: [], checks: { verifiedRefs: [originalRef], coverage: { since: 0, through: asOfSeq, window: 32768,
+				reviewed: 1, batches: [{ units: 1, digest: "saved", first: originalRef, last: originalRef }] } },
+		};
+		manager.appendCustomMessageEntry("rally-router-handoff", legacyView, false, document);
+		events.append("router_handoff", { logicalId: legacyLogical, baseEpoch: 0, epoch: 1, executionId,
+			snapshotId, seedFile: basename(manager.getSessionFile()), asOfSeq, intentFloor: [],
+			digest: createHash("sha256").update(JSON.stringify([document, legacyView])).digest("hex") });
+	}
+
 	let main, canRun = true;
 	main = new MainAgent(paths, events, () => {}, {
 		models, canRun: () => canRun, canReply: () => true,
@@ -78,7 +111,11 @@ async function child(mode, home) {
 			appendFileSync(receiptPath(home), body + "\n");
 			throw new Error("Offline adapter: accepted, response lost");
 		},
-		continuity: contextContinuity({ models, events, tasks, cwd: paths.mainCwd, agentDir: paths.agentDir, canRun: () => true }),
+		memory: () => memory, taskState: () => taskState,
+		customTools: [{ name: "fixture_read_only", label: "Read-only fixture", description: "Fixture tool", parameters: Type.Object({}),
+			execute: async () => assert.fail("no tool should execute during restart/receipt verification") }],
+		continuity: contextContinuity({ events, tasks, latestUserId: () => main.recentQuoteIds()[0] }),
+		handoffCoach: createHandoffCoach({ models, events, tasks, canRun: () => true }),
 		handoffRuntime: () => ({
 			tasks: tasks.list().map(task => ({ id: task.id, runId: task.runs.at(-1)?.id, state: "open" })),
 			operations: tasks.list().flatMap(task => tasks.operations.list(task.id).map(op => ({ id: op.id, taskId: task.id, runId: op.runId, state: op.state }))),
@@ -89,7 +126,21 @@ async function child(mode, home) {
 	const row = value => main.state().messages.find(line => line.role === "user" && line.text === value);
 	try {
 		await main.start();
-		if (mode === "resume-corrupt") {
+		if (mode === "resume-legacy") {
+			assert.equal(main.state().conversation.id, legacyLogical);
+			assert.equal(main.quote({ id: "#1" }).text, original);
+			let calls = 0;
+			faux.setResponses([context => {
+				calls++;
+				const payload = context.messages.map(text).join("\n");
+				assert.ok(payload.includes(legacyView) && payload.includes(memory));
+				assert.ok(!payload.includes("phase6-verified-snapshot"), "persisted coverage metadata is not model input");
+				return fauxAssistantMessage("旧版接手已正常恢复");
+			}]);
+			await main.send("从旧版继续");
+			await waitFor(() => row("从旧版继续")?.delivery?.status === "done");
+			assert.equal(calls, 1);
+		} else if (mode === "resume-corrupt") {
 			assert.match(main.state().notice ?? "", /ROUTER_HANDOFF_COMMITTED_SEED_INVALID/);
 			assert.equal(main.state().model, null);
 			assert.equal(row(processed).delivery.reply.status, "unknown");
@@ -139,14 +190,11 @@ async function child(mode, home) {
 				const body = text(context.messages.findLast(message => message.role === "user"));
 				assert.ok(!body.includes(queued) && !body.includes(cancelled), "unadmitted body reached the Coach");
 				const input = JSON.parse(body);
-				const refs = input.protectedRefs;
+				assert.ok(input.context.length, "handoff must be supplied current projection");
+				assert.match(body, /COMPACTED_BEFORE_HANDOFF/);
+				assert.ok(!body.includes("草稿限制已记录") && !body.includes("已有但未确认的回复"), "compacted-away assistant turns reached Coach");
 				return fauxAssistantMessage(JSON.stringify({
-					sections: {
-						focus: [{ text: marker, refs: refs.slice(0, 1) }],
-						requirements: refs.map(ref => ({ text: "按原文核对当前要求", refs: [ref] })),
-						state: [], decisions: [], open: [], lookup: [],
-					},
-					reviewed: input.requiredReview,
+					document: `${marker}\n当前目标：${original}\n原文回看：${originalRef}\n未知操作只核对回执。`,
 				}));
 			}]);
 			await main.handoff();
@@ -174,7 +222,11 @@ async function child(mode, home) {
 				assert.equal(payload.includes(marker), committed, "wrong execution projection loaded");
 				assert.equal(payload.includes("COMPACTED_BEFORE_HANDOFF"), !committed);
 				assert.ok(payload.includes(original) && payload.includes(queued));
+				assert.ok(payload.includes(memory) && payload.includes(taskState), "normal memory and live host state must still be injected");
+				assert.ok(getCurrentTools(context.messages).some(tool => tool.name === "fixture_read_only"), "normal tool list must be present");
+				if (committed) assert.ok(payload.includes("unknown-effect") && payload.includes('"state":"unknown"'));
 				assert.ok(!payload.includes(cancelled));
+				assert.ok(!payload.includes("草稿限制已记录") && !payload.includes("已有但未确认的回复"), "new request inherited old assistant text");
 				return fauxAssistantMessage("安全继续原请求");
 			}]);
 			await main.updateInbox({ action: "resume" });
@@ -235,5 +287,16 @@ else for (const boundary of ["before", "after"]) {
 			}));
 			rmSync(home, { recursive: true, force: true });
 		}
+	});
+}
+
+if (process.argv[2] !== "child") {
+	test("opens a previously committed schema-1 seed without another handoff", { timeout: 15_000 }, async () => {
+		const home = mkdtempSync(join(tmpdir(), "rally-handoff-legacy-"));
+		try {
+			const proc = fork(fileURLToPath(import.meta.url), ["child", "resume-legacy", home], { execArgv: ["--conditions=source"] });
+			const [code, signal] = await once(proc, "exit");
+			assert.equal(code, 0, signal);
+		} finally { rmSync(home, { recursive: true, force: true }); }
 	});
 }

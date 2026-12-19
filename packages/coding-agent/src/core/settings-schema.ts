@@ -16,6 +16,12 @@ const CompactionModelOverrideSchema = Type.Object({
 });
 
 const CompactionSettingsSchema = Type.Object({
+	handoff: Type.Optional(Type.Object({
+		enabled: Type.Optional(Type.Boolean({ default: true })),
+		compactions: Type.Optional(Type.Integer({ minimum: 1, default: 5 })),
+		originalTokens: Type.Optional(Type.Integer({ minimum: 1, default: 500000 })),
+		cooldownMs: Type.Optional(Type.Integer({ minimum: 1, default: 300000 })),
+	}, { description: "Rally silent Router handoff. Either execution-local threshold is sufficient." })),
 	continuityBudget: Type.Optional(Type.Object({
 		summary: Type.Integer({ minimum: 256, maximum: 8192, default: 4096 }),
 		index: Type.Integer({ minimum: 64, maximum: 2048, default: 1024 }),

@@ -50,7 +50,7 @@ describe("live continuity compaction (offline)", () => {
 		expect(entry).toMatchObject({
 			type: "compaction",
 			firstKeptEntryId: entry?.id,
-			details: { continuity: { depth: 0, total: 1, through: 3 } },
+			details: { continuity: { total: 1, through: 3 } },
 		});
 		expect(result.summary).toContain(activeSource.text);
 		expect(result.summary).toContain("不要重发");
@@ -227,53 +227,33 @@ describe("live continuity compaction (offline)", () => {
 		},
 	);
 
-	it("persists a coverage receipt from verified reconstruction but never from rolling model JSON", async () => {
+	it("resumes a legacy checkpoint without running a rebuild or requiring receipts from the summarizer", async () => {
 		const h = await setup();
-		const coverage = { since: 0, through: 3, reviewed: 1, batches: [{ units: 1, digest: "host-digest" }] };
-		h.session.setContinuityCompaction({
-			readSnapshot: () => h.snapshot,
-			rebuild: async () => ({ ...draft(), coverage }),
+		const oldRef = "tool:4:0:previously-admitted";
+		const previous = "旧工作摘要\n\n## 热点索引（原文引用）\n- " + oldRef;
+		const protectedBefore = "过去的宿主附录，仅属于当时的任务。";
+		h.sessionManager.appendCompaction(previous + protectedBefore, null, 50, {
+			continuity: { total: 4, through: 2, appendixOffset: previous.length, refs: [oldRef],
+				depth: 4, verifiedThrough: 1, verifiedRefs: ["obsolete"], coverage: { reviewed: 1 } },
 		});
-		for (let round = 0; round < 4; round++) {
-			if (round > 0) {
-				h.setResponses([fauxAssistantMessage("closed")]);
-				await h.session.prompt(`round ${round}`);
-			}
-			if (round < 3) {
-				h.setResponses([fauxAssistantMessage(JSON.stringify({ ...draft(), coverage: { forged: true } }))]);
-			}
-			const result = await h.session.compact();
-			if (round < 3) expect(result.details).not.toHaveProperty("continuity.coverage");
-			else expect(result.details).toMatchObject({ continuity: { depth: 0, coverage } });
-		}
-	});
-
-	it("tries source rebuilding at recursive depths three and four and refuses an unverified fifth rewrite", async () => {
-		const h = await setup();
-		const attempts: number[] = [];
-		let stage = 0;
-		h.session.setContinuityCompaction({
-			readSnapshot: () => ({ revision: String(stage), through: stage, requiredSources: [activeSource] }),
-			async rebuild(input) {
-				attempts.push(input.snapshot.through);
-				throw new Error("source unavailable");
-			},
-		});
-		for (stage = 1; stage <= 5; stage++) {
-			if (stage > 1) {
-				h.setResponses([fauxAssistantMessage(`round ${stage} closed`)]);
-				await h.session.prompt(`round ${stage}`);
-			}
-			h.setResponses([fauxAssistantMessage(JSON.stringify(draft()))]);
-			const result = await h.session.compact();
-			expect(result.details).toMatchObject({ continuity: { depth: stage - 1, total: stage } });
-		}
-		h.setResponses([fauxAssistantMessage("sixth round closed")]);
-		await h.session.prompt("round 6");
-		const previous = h.sessionManager.getLeafId();
-		await expect(h.session.compact()).rejects.toThrow("CONTINUITY_REBUILD_REQUIRED");
-		expect(h.sessionManager.getLeafId()).toBe(previous);
-		expect(attempts).toEqual([4, 5, 6]);
+		h.sessionManager.appendMessage({ role: "user", content: "继续核对，不执行新的操作", timestamp: 4 });
+		h.sessionManager.appendMessage(fauxAssistantMessage("已检查"));
+		let calls = 0;
+		h.setResponses([ctx => {
+			calls++;
+			const payload = JSON.stringify(ctx.messages);
+			expect(payload).toContain(previous.split("\n")[0]);
+			expect(payload).toContain(oldRef);
+			expect(payload).not.toContain(protectedBefore);
+			return fauxAssistantMessage(JSON.stringify(draft(oldRef)));
+		}]);
+		const result = await h.session.compact();
+		expect(calls).toBe(1);
+		expect(result.summary).toContain(activeSource.text);
+		expect(result.summary).toContain(oldRef);
+		expect(result.details).toEqual({ continuity: {
+			total: 5, through: 3, appendixOffset: expect.any(Number), refs: [oldRef],
+		} });
 	});
 
 	it("rejects a draft that fits by itself but not with live prompt additions", async () => {

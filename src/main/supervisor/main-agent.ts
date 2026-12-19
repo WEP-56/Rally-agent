@@ -6,6 +6,7 @@ import {
 	type AgentSession,
 	type AgentSessionEvent,
 	type ContinuityCompactionHost,
+	estimateTokens, sessionEntryToContextMessages, type SessionEntry,
 	SessionManager,
 	type ToolDefinition,
 } from "@rally/coding-agent";
@@ -38,7 +39,7 @@ import { compactDeleteRelay, repairDeleteGateContext } from "./delete-gate.ts";
 import { clipText, saveDetails } from "./payload-budget.ts";
 import { atomicWrite } from "../memory-store.ts";
 import { captureToolEvidence, chatEvidence } from "./record-evidence.ts";
-import { buildRouterHandoff, renderRouterHandoff, type RouterHandoffRuntime } from "./router-handoff-document.ts";
+import { buildRouterHandoff, renderRouterHandoff, type RouterHandoffRuntime, type HandoffCoach } from "./router-handoff-document.ts";
 import { ImReplyNotSent } from "../im-reply.ts";
 
 /** Tools the main agent may call: read-only file access only (docs 02 section 2). */
@@ -51,13 +52,20 @@ const REPLY_TIMEOUT_MS = 30_000;
 const REPLY_UNKNOWN = "无法确认回复是否送达；请核对原聊天。Rally 不会重发这条回复。";
 const TURN_INTERRUPTED = "无法确认原任务是否已执行，请核对已有进展。跳过后可发送新指令，Rally 不会重跑原任务。";
 
+interface RouterUsage {
+	leaf: string | null; compactions: number; originalTokens: number;
+	attempt?: { compactions: number; originalTokens: number; retryAfter: number };
+}
+const emptyUsage = (): RouterUsage => ({ leaf: null, compactions: 0, originalTokens: 0 });
+
 export interface MainAgentOptions {
 	resources?(): ResourceStore;
 	toolProviders?: ToolProviderStore;
 	models: ModelStore;
 	customTools?: ToolDefinition[];
 	continuity?: ContinuityCompactionHost;
-	/** Host only. No renderer IPC, model tool or automatic trigger. */
+	/** Private host maintenance; never a renderer IPC or model tool. */
+	handoffCoach?: HandoffCoach;
 	handoffRuntime?(): RouterHandoffRuntime;
 	onRouterChanged?(): void;
 	workspace?(): WorkspaceState;
@@ -101,7 +109,9 @@ export class MainAgent {
 	private nextLine = 1;
 	private busy = false;
 	private loopFailed = false;
-	private compactions = 0;
+	private usage = emptyUsage();
+	private autoPreparing = false;
+	private usageWriteFailed = false;
 	private header: ChatHeaderState = { activity: null, showCompact: false, showNewConversation: false };
 	private localSubmissions = 0;
 	private inboxTurn?: Promise<void>;
@@ -124,6 +134,7 @@ export class MainAgent {
 	private readonly customTools: ToolDefinition[];
 	private readonly models: ModelStore;
 	private readonly continuity?: ContinuityCompactionHost;
+	private readonly handoffCoach?: HandoffCoach;
 	private readonly resources?: () => ResourceStore;
 	private imageAttempt?: { messageId: string; toolCallId: string; request: string; canCorrect: boolean };
 	private readonly workspace?: () => WorkspaceState;
@@ -160,6 +171,7 @@ export class MainAgent {
 		}, (message, id, request) => this.claimImageRequest(message, id, request)));
 		this.models = options.models;
 		this.continuity = options.continuity;
+		this.handoffCoach = options.handoffCoach;
 		this.handoffRuntime = options.handoffRuntime;
 		this.onRouterChanged = options.onRouterChanged;
 		this.resources = options.resources;
@@ -373,6 +385,7 @@ export class MainAgent {
 		this.inboxTimer.unref();
 		this.drainInbox();
 		void this.flushReplies().catch(error => console.error("Inbox reply persistence failed", error));
+		this.maybeHandoff();
 	}
 
 	state(): ChatState {
@@ -660,8 +673,96 @@ export class MainAgent {
 		}
 	}
 
+	/** Journal the cursor alongside both totals. A crash between Pi's append and this checkpoint
+	 * only needs the missing suffix; a rotation keeps the latest leaf ID in the new segment. */
+	private writeUsage() {
+		if (this.usageWriteFailed) return false;
+		try {
+			this.events.append("router_usage", { logicalId: this.conversation?.id ?? "main", epoch: this.execution?.epoch ?? 0, ...this.usage });
+			return true;
+		} catch (error) {
+			// Keep the existing writer. Never spend a model call without a durable attempt reservation.
+			this.usageWriteFailed = true;
+			console.warn("Automatic Router handoff suspended: cannot persist usage", error);
+			return false;
+		}
+	}
+
+	private updateUsage(manager: SessionManager) {
+		const leaf = manager.getLeafId();
+		if (this.usage.leaf === leaf) return;
+		const next = { ...this.usage, leaf };
+		let id = leaf;
+		while (id && id !== this.usage.leaf) {
+			const entry = manager.getEntry(id);
+			if (!entry) throw Error("ROUTER_USAGE_MISSING_ENTRY");
+			addUsage(next, entry);
+			id = entry.parentId;
+		}
+		if (id !== this.usage.leaf) return this.recountUsage(manager); // cursor belonged to a different branch
+		this.usage = next;
+		this.writeUsage();
+	}
+
+	private recoverUsage(manager: SessionManager) {
+		const saved = this.events.latest("router_usage")?.data;
+		this.usage = emptyUsage();
+		if (saved && saved.logicalId === (this.conversation?.id ?? "main") && saved.epoch === (this.execution?.epoch ?? 0) &&
+			Number.isSafeInteger(saved.compactions) && Number(saved.compactions) >= 0 && Number.isSafeInteger(saved.originalTokens) && Number(saved.originalTokens) >= 0 &&
+			(typeof saved.leaf === "string" && manager.getEntry(saved.leaf) || saved.leaf === null)) {
+			this.usage = { leaf: saved.leaf as string | null, compactions: Number(saved.compactions),
+				originalTokens: Number(saved.originalTokens), attempt: saved.attempt as RouterUsage["attempt"] };
+			this.updateUsage(manager);
+			return;
+		}
+		this.recountUsage(manager);
+	}
+
+	private recountUsage(manager: SessionManager): void {
+		// A one-time upgrade of the active Pi execution (or out-of-band branch change), not a Coach history scan.
+		// Physical rotation preserved ID/timestamp pairs; copied tails count once.
+		this.usage = emptyUsage();
+		if (!manager.getHeader()?.segmentCompactionId) { this.updateUsage(manager); return; }
+		const seen = new Set<string>(), files = new Set<string>();
+		let segment = manager;
+		for (;;) {
+			for (const entry of segment.getBranch()) {
+				const key = entry.id + ":" + entry.timestamp;
+				if (!seen.has(key)) { seen.add(key); addUsage(this.usage, entry); }
+			}
+			const h = segment.getHeader(), parent = h?.parentSession;
+			if (!h?.segmentCompactionId || !parent || dirname(parent) !== manager.getSessionDir() || extname(parent) !== ".jsonl" || files.has(parent) || !existsSync(parent)) break;
+			files.add(parent); segment = SessionManager.open(parent, manager.getSessionDir(), manager.getCwd());
+		}
+		this.usage.leaf = manager.getLeafId();
+		this.writeUsage();
+	}
+
+	private maybeHandoff() {
+		const session = this.session;
+		if (!this.handoffCoach || !this.handoffRuntime || !this.model || !session?.isIdle || this.autoPreparing || this.usageWriteFailed ||
+			this.handoffAttempt || this.pausing || this.replacing || this.inboxTurn || this.localSubmissions ||
+			this.replying || this.inboxPaused || this.hasPendingInbox() || this.isBusy() || !this.canRun()) return;
+		const policy = session.settingsManager.getRouterHandoffSettings();
+		const { compactions, originalTokens, attempt } = this.usage;
+		if (!policy.enabled || compactions < policy.compactions && originalTokens < policy.originalTokens ||
+			attempt && (Date.now() < attempt.retryAfter || compactions === attempt.compactions && originalTokens === attempt.originalTokens)) return;
+		// Reserve the attempt before any model call. After a crash or failure, require both
+		// expiry and different work. The periodic availability check never retries in a loop.
+		const reservation = this.usage.attempt = { compactions, originalTokens, retryAfter: Date.now() + policy.cooldownMs };
+		if (!this.writeUsage()) return;
+		this.autoPreparing = true;
+		void this.handoff().catch(error => {
+			if (this.usage.attempt === reservation && !this.disposed && !this.pausing) {
+				this.usage.attempt = { ...reservation, retryAfter: Date.now() + policy.cooldownMs };
+				this.writeUsage();
+				console.warn("Silent Router handoff deferred:", error instanceof Error ? error.message : error);
+			}
+		}).finally(() => { this.autoPreparing = false; });
+	}
+
 	/**
-	 * Explicit host maintenance operation only. Generation never stops the old Router or consumes
+	 * Only run between turns. Generation never stops the old Router or consumes
 	 * its inbox. Any new event invalidates the snapshot. The single router_handoff append selects
 	 * BOTH the execution directory and its private seed; uncommitted directories are not candidates
 	 * for cold restore. No user message, Worker action, relay ACK or model inference is synthesized.
@@ -669,12 +770,12 @@ export class MainAgent {
 	async handoff(signal?: AbortSignal): Promise<void> {
 		await this.start();
 		const old = this.session;
-		if (!old?.model || !this.continuity?.rebuild || !this.handoffRuntime || this.handoffAttempt)
+		if (!old?.model || !this.handoffCoach || !this.handoffRuntime || this.handoffAttempt)
 			throw Error("ROUTER_HANDOFF_UNAVAILABLE");
 		const base = this.execution, asOfSeq = this.events.lastSeq(), leaf = old.sessionManager.getLeafId();
 		const logicalId = this.conversation?.id ?? "main", baseEpoch = base?.epoch ?? 0;
 		const selection = old.model, thinking = old.thinkingLevel;
-		const revision = this.continuity.currentRevision?.();
+		const revision = this.continuity?.currentRevision?.();
 		const runtime = this.handoffRuntime();
 		const abort = new AbortController();
 		const stop = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
@@ -683,7 +784,7 @@ export class MainAgent {
 			if (this.session !== old || this.execution !== base || this.events.lastSeq() !== asOfSeq ||
 				old.sessionManager.getLeafId() !== leaf || old.model !== selection || old.thinkingLevel !== thinking ||
 				this.continuity?.currentRevision?.() !== revision || this.disposed || this.pausing || !this.canRun() ||
-				this.isBusy() || !old.isIdle || this.replacing || this.inboxTurn || this.localSubmissions || this.replying)
+				this.isBusy() || !old.isIdle || this.autoPreparing && (this.inboxPaused || this.hasPendingInbox()) || this.replacing || this.inboxTurn || this.localSubmissions || this.replying)
 				throw Error("ROUTER_HANDOFF_STALE_OR_BUSY");
 		};
 		current();
@@ -710,10 +811,9 @@ export class MainAgent {
 			const dir = join(oldDir, ".routers", executionId);
 			let next: AgentSession | undefined, unwatch: (() => void) | undefined, file: string | undefined;
 			try {
-				// A true switch is rare and explicit. Rebuild from all in-scope user evidence rather
-				// than trusting an old semantic handoff or assuming a missing verified watermark.
-				const document = await buildRouterHandoff({ continuity: this.continuity!, runtime, logicalId, baseEpoch, asOfSeq,
-					budget: this.continuity!.budget ?? old.settingsManager.getContinuityCompactionBudget() ?? { summary: 4096, index: 1024 }, signal: stop });
+				// Pi already projects the current summary/index and uncompacted suffix. No archive scan.
+				const document = await buildRouterHandoff({ coach: this.handoffCoach!, messages: old.messages, runtime, logicalId, baseEpoch, asOfSeq,
+					budget: this.continuity?.budget ?? old.settingsManager.getContinuityCompactionBudget() ?? { summary: 4096, index: 1024 }, signal: stop });
 				current();
 				const view = renderRouterHandoff(document);
 				const manager = SessionManager.create(this.paths.mainCwd, dir);
@@ -738,6 +838,7 @@ export class MainAgent {
 							line.delivery?.status === "failed" && line.delivery.notStarted).map(line => line.id) });
 					// No await and no user callbacks between commit and revocation of the old lease.
 					this.execution = execution;
+					this.usage = emptyUsage();
 					this.markRouterIntentFloor();
 					this.session = next; next = undefined;
 					const previousListener = this.unsubscribe;
@@ -875,8 +976,7 @@ export class MainAgent {
 			const sessionManager = execution ? this.openExecution(dir, execution) :
 				newId ? SessionManager.create(this.paths.mainCwd, dir) : SessionManager.continueRecent(this.paths.mainCwd, dir);
 			if (!newId) repairDeleteGateContext(sessionManager, join(this.paths.stateDir, "gate-manifests"));
-			const compactions = newId ? 0 : countCompactions(sessionManager);
-			if (!newId) this.rotateSession(sessionManager);
+			if (!newId) { this.recoverUsage(sessionManager); this.rotateSession(sessionManager); }
 			const { session, modelFallbackMessage } = await this.prepareSession(sessionManager);
 			candidate = session;
 			if (this.disposed) { await closeRoleSession(session); return; }
@@ -889,6 +989,7 @@ export class MainAgent {
 				const event = this.events.append("chat_reset", { conversationId: newId });
 				this.conversation = { id: newId, at: event.at };
 				this.execution = undefined;
+				this.usage = emptyUsage();
 				this.routerIntentFloor = undefined;
 				this.unsubscribe?.();
 				this.messages.length = 0;
@@ -900,7 +1001,6 @@ export class MainAgent {
 				this.setInboxPaused(false);
 			}
 			this.session = session;
-			this.compactions = compactions;
 			candidate = undefined;
 			this.unsubscribe = this.watch(session);
 			this.notice = modelFallbackMessage ?? null;
@@ -1083,7 +1183,7 @@ export class MainAgent {
 					this.addSystemLine(this.notice);
 				}
 				if (event.result && !event.aborted && this.session) {
-					this.compactions++;
+					this.updateUsage(this.session.sessionManager);
 					this.rotateSession(this.session.sessionManager);
 				}
 				this.refreshHeader();
@@ -1104,7 +1204,7 @@ export class MainAgent {
 				this.emit({ type: "header", header: this.header });
 				if (event.aborted && this.activeInput) this.inputError ??= "处理被中断，请核对已有进展。";
 				this.contextBefore = undefined;
-				if (this.session) this.rotateSession(this.session.sessionManager);
+				if (this.session) { this.updateUsage(this.session.sessionManager); this.rotateSession(this.session.sessionManager); }
 				const failedRelayIds = [...this.attemptedRelayIds];
 				this.queuedRelays.clear();
 				this.selectedRelayIds = [];
@@ -1296,7 +1396,7 @@ export class MainAgent {
 		// earlier for models with an unusually low threshold.
 		const warning = Math.max(threshold / 2, threshold - 0.3);
 		const showCompact = usage?.tokens != null && usage.tokens > 0 && usage.tokens >= warning * usage.contextWindow;
-		const showNewConversation = this.compactions >= NEW_CONVERSATION_COMPACTIONS;
+		const showNewConversation = this.usage.compactions >= NEW_CONVERSATION_COMPACTIONS;
 		if (this.header.showCompact === showCompact && this.header.showNewConversation === showNewConversation) return;
 		this.header = { ...this.header, showCompact, showNewConversation };
 		this.emit({ type: "header", header: this.header });
@@ -1380,21 +1480,13 @@ export class MainAgent {
 	}
 }
 
-/** Earlier segments may retain copies of compaction entries. Count each once, stopping at the UI threshold. */
-function countCompactions(manager: SessionManager): number {
-	const ids = new Set<string>();
-	const visited = new Set<string>();
-	while (ids.size < NEW_CONVERSATION_COMPACTIONS) {
-		for (const entry of manager.getBranch()) if (entry.type === "compaction") ids.add(entry.id);
-		if (ids.size >= NEW_CONVERSATION_COMPACTIONS) break;
-		const header = manager.getHeader();
-		const parent = header?.parentSession;
-		if (!header?.segmentCompactionId || !parent || dirname(parent) !== manager.getSessionDir() || extname(parent) !== ".jsonl" || visited.has(parent)) break;
-		visited.add(parent);
-		try { manager = SessionManager.open(parent, manager.getSessionDir(), manager.getCwd()); }
-		catch { break; }
-	}
-	return ids.size;
+/** Meter original, newly persisted Router conversation content, not provider requests, host
+ * projections, handoff/summary text or copied segment entries. Pi's count is a local estimate. */
+function addUsage(usage: RouterUsage, entry: SessionEntry) {
+	if (entry.type === "compaction") { usage.compactions++; return; }
+	if (entry.type === "custom_message" ? entry.customType !== "rally-relay" :
+		entry.type !== "message" || !["user", "assistant", "toolResult", "bashExecution"].includes(entry.message.role)) return;
+	for (const message of sessionEntryToContextMessages(entry)) usage.originalTokens += estimateTokens(message);
 }
 
 function toolActivity(name: string): ChatActivity {

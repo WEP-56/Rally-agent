@@ -2,13 +2,12 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { lstatSync, readFileSync } from "node:fs";
 import { Type, type Static } from "typebox";
-import type { ToolDefinition } from "@rally/coding-agent";
+import type { ContinuitySnapshot, ToolDefinition } from "@rally/coding-agent";
 import type { ChatDelivery } from "../../shared/ipc.ts";
 import type { Task } from "../../shared/task.ts";
 import { toolResultText, type ToolCall } from "../../shared/tools.ts";
 import type { EventLog, LoggedEvent } from "./event-log.ts";
 import { clipText, saveDetails } from "./payload-budget.ts";
-import type { WorkerOperation } from "./worker-operations.ts";
 import type { TaskStore } from "./task-store.ts";
 
 const PAGE_BYTES = 8 * 1024;
@@ -130,7 +129,15 @@ function firstMatching<T>(items: Iterable<T>, predicate: (item: T) => boolean): 
 	for (const item of items) if (predicate(item)) return item;
 }
 
-export function chatEvidence(events: EventLog, messageId: string, tools: boolean) {
+/** A persisted Pi turn can outlive a later inbox withdrawal. Resolve its latest row by exact ID. */
+export function hiddenUserStatus(events: EventLog, messageId: string): ChatDelivery["status"] | "missing" | undefined {
+	const row = chatById(events, messageId);
+	const source = row && chat(row);
+	if (source?.role !== "user") return "missing";
+	return modelVisible(source.status) ? undefined : source.status;
+}
+
+export function chatEvidence(events: EventLog, messageId: string, tools: boolean): { ref?: string; tools?: Array<{ id: string; name: string; ref: string }> } {
 	const event = chatById(events, messageId);
 	const source = event && chat(event);
 	if (!event || !source || !modelVisible(source.status)) return {};
@@ -154,254 +161,70 @@ export function chatEvidence(events: EventLog, messageId: string, tools: boolean
 	};
 }
 
-type EvidenceUserEvent = {
-	seq: number;
-	firstSeq: number;
-	id: string;
-	status: ChatDelivery["status"] | undefined;
-	attachmentCount?: number;
-	text: string;
-	ref?: string;
-};
-
-export interface EvidenceCohort {
-	asOfSeq: number;
-	afterSeq: number;
-	userEvents: EvidenceUserEvent[];
-	latestAdmitted?: EvidenceUserEvent;
-	activeRevisions: { fromSeq: number | null; userEvents: EvidenceUserEvent[]; coverage: string };
-	activeGoals: {
-		id: string;
-		title: string;
-		ref?: string;
-		quotes: (Task["quotes"][number] & { ref?: string })[];
-		inputs: (Omit<Task["inputs"][number], "quotes"> & {
-			ref?: string;
-			quotes?: (Task["quotes"][number] & { ref?: string })[];
-		})[];
-		runId?: string;
-		pendingGateIds: string[];
-		unknownOperations: { id: string; tool: string; runId: string }[];
-	}[];
-	gaps: string[];
-}
-
-/** Synchronous watermarked snapshot. Never uses the prior summary, wall-clock lookback or search terms. */
-export function collectEvidence(
-	events: EventLog,
-	tasks: readonly Task[],
-	afterSeq: number,
-	unresolved?: (task: Task) => readonly WorkerOperation[],
-): EvidenceCohort {
-	const asOfSeq = events.lastSeq();
-	const reset = events.latest("chat_reset")?.seq ?? 0;
-	if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > asOfSeq) throw Error("Invalid evidence watermark");
-	const floor = Math.max(afterSeq, reset);
-	const gaps = events.warnings.length ? ["Event log reports damaged or missing source records."] : [];
-	const starts = new Map<string, number>();
-	function firstSeq(id: string, fallback: number) {
-		const cached = starts.get(id);
-		if (cached !== undefined) return cached;
-		const found = chatById(events, id, false, reset)?.seq ?? fallback;
-		starts.set(id, found);
-		return found;
-	}
-	function userEvidence(event: LoggedEvent, source: NonNullable<ReturnType<typeof chat>>): EvidenceUserEvent {
-		const admitted = modelVisible(source.status);
-		return {
-			seq: event.seq,
-			firstSeq: event.seq,
-			id: source.id,
-			status: source.status,
-			text: admitted ? source.text : "",
-			...(admitted ? { ref: pointer("chat", event.seq, 0, source),
-				...(source.attachments.length ? { attachmentCount: source.attachments.length } : {}) } : {}),
-		};
-	}
-	function operationFacts(task: Task) {
-		if (unresolved) return unresolved(task);
-		const seen = new Map<string, WorkerOperation>();
-		for (const event of events.scan({ kinds: ["worker_operation"], key: "task:" + task.id })) {
-			const op = event.data.op as WorkerOperation | undefined;
-			if (op && event.data.taskId === task.id) seen.set(`${op.runId}:${op.id}`, op);
-		}
-		return [...seen.values()].filter(op => op.state === "unknown");
-	}
-	const activeRange: { first: number | null } = { first: null };
-	const activeGoals = tasks.flatMap((task) => {
-		const unknownOperations = operationFacts(task)
-			.filter((op) => op.signature)
-			.map(({ id, tool, runId }) => ({ id, tool, runId }));
-		if ((task.ended || task.archivedAt) && !unknownOperations.length) return [];
-		const own = (reverse: boolean) => firstMatching(events.scan({ key: "task:" + task.id, reverse }), event =>
-			originalTask(event)?.id === task.id);
-		const latest = own(true);
-		const frozen = latest && { event: latest, source: taskSource(originalTask(latest)!) };
-		const current = taskSource(task);
-		const linked = new Map<string, LoggedEvent | undefined>();
-		for (const { messageId } of [...current.quotes, ...current.inputs.flatMap(input => input.quotes ?? [])]) {
-			if (!linked.has(messageId)) linked.set(messageId, chatById(events, messageId));
-		}
-		let goalStart = Math.max(reset + 1, own(false)?.seq ?? reset + 1);
-		for (const quote of [...current.quotes, ...current.inputs.flatMap(input => input.quotes ?? [])]) {
-			const candidate = linked.get(quote.messageId);
-			if (candidate && candidate.seq > reset && chat(candidate)?.text === quote.text)
-				goalStart = Math.min(goalStart, firstSeq(quote.messageId, candidate.seq));
-		}
-		activeRange.first = activeRange.first === null ? goalStart : Math.min(activeRange.first, goalStart);
-		const ref = frozen ? pointer("task", frozen.event.seq, 0, frozen.source) : undefined;
-		if (!ref) gaps.push(`No durable task source: ${task.id}`);
-		const evidenceRef = taskEvidenceRefs(frozen);
-		// Legacy task records may contain a frozen copy of a now-hidden inbox message.
-		const visibleQuote = (quote: Task["quotes"][number]) => {
-			const row = linked.get(quote.messageId);
-			return !row || modelVisible(chat(row)?.status);
-		};
-		const visibleInputs = current.inputs.filter(input => input.quotes?.every(visibleQuote) !== false);
-		const visibleQuotes = current.quotes.filter(visibleQuote);
-		if (visibleQuotes.length !== current.quotes.length || visibleInputs.length !== current.inputs.length)
-			gaps.push(`A task requirement is no longer visible: ${task.id}`);
-		const quotes = visibleQuotes.map((quote) => ({
-			...structuredClone(quote),
-			ref: evidenceRef(quote),
-		}));
-		const inputs = visibleInputs.map((input) => ({
-			...structuredClone(input),
-			ref: evidenceRef(input),
-			quotes: input.quotes?.map((quote) => ({ ...structuredClone(quote), ref: evidenceRef(quote) })),
-		}));
-		if (
-			quotes.some((quote) => !quote.ref) ||
-			inputs.some((input) => !input.ref || input.quotes?.some((quote) => !quote.ref))
-		)
-			gaps.push(`A requirement revision has no exact durable source: ${task.id}`);
-		return [
-			{
-				id: task.id,
-				title: task.title,
-				ref,
-				quotes,
-				inputs,
-				runId: task.runs.at(-1)?.id,
-				pendingGateIds: (task.gates ?? []).filter((gate) => !gate.decision).map((gate) => gate.id),
-				unknownOperations,
-			},
-		];
-	});
-	const firstActive = activeRange.first;
-	// The delta and an active goal's original revision range are intentional reads,
-	// but nothing requires opening the rest of the archival payloads.
-	const from = Math.max(reset, firstActive === null ? floor : Math.min(floor, firstActive - 1));
-	const rows = new Map<string, EvidenceUserEvent>();
-	let maxAdmittedId = 0;
-	// Visit newest first: save the final (possibly withdrawn) state once, and update only
-	// firstSeq on each earlier occurrence. Never look up a message ID inside this loop.
-	function collectRange(afterSeq: number, toSeq: number) {
-		for (const event of events.scan({ kinds: ["chat_message"], key: "chat:role:user", afterSeq, toSeq, reverse: true })) {
-			const source = chat(event);
-			if (source?.role !== "user") continue;
-			const latest = rows.get(source.id);
-			if (latest) { latest.firstSeq = event.seq; continue; }
-			const row = userEvidence(event, source);
-			rows.set(source.id, row);
-			if (row.ref) maxAdmittedId = Math.max(maxAdmittedId, Number(event.data.n));
-		}
-	}
-	collectRange(from, asOfSeq);
-	let cursor = from;
-	let priorMax = cursor > reset ? events.lastChatId(cursor) : 0;
-	// A late update does not make an older request the latest original. A fresh ID
-	// above the prefix high-water proves that nothing before the cursor can win.
-	for (let span = 64; cursor > reset && maxAdmittedId <= priorMax; span *= 2) {
-		const next = Math.max(reset, cursor - span);
-		collectRange(next, cursor);
-		cursor = next;
-		priorMax = cursor > reset ? events.lastChatId(cursor) : 0;
-	}
-	// Some touched IDs may predate even that range. Resolve their original positions
-	// together from compact prefix metadata; only hydrate a matching source to validate it.
-	const pending = new Map<string, EvidenceUserEvent>();
-	if (cursor > reset) for (const row of rows.values()) {
-		const id = Number(row.id.slice(1));
-		if (id <= priorMax) pending.set("chat:" + id, row);
-	}
-	if (pending.size) for (const entry of events.scanRows({ kinds: ["chat_message"], key: "chat:role:user", afterSeq: reset, toSeq: cursor })) {
-		const key = entry.keys.find(key => pending.has(key));
-		if (!key) continue;
-		const row = pending.get(key)!;
-		const original = events.at(entry.seq);
-		if (!original || chat(original)?.id !== row.id) continue;
-		row.firstSeq = entry.seq;
-		pending.delete(key);
-		if (!pending.size) break;
-	}
-	const userEvents = [...rows.values()].filter(row => row.seq > floor).sort((a, b) => a.firstSeq - b.firstSeq);
-	let latestAdmitted: EvidenceUserEvent | undefined;
-	for (const row of rows.values()) {
-		if (row.ref && (!latestAdmitted || row.firstSeq > latestAdmitted.firstSeq)) latestAdmitted = row;
-	}
-	const activeRevisions = {
-		fromSeq: firstActive,
-		userEvents:
-			firstActive === null
-				? []
-				: [...rows.values()].filter(event => event.firstSeq >= firstActive && event.seq <= floor).sort((a, b) => a.firstSeq - b.firstSeq),
-		coverage:
-			"Additional current-conversation user records from the earliest active goal's linked quote or durable task creation; not automatically linked to that goal. Earlier unlinked amendments before a chat reset are not covered.",
+/** Only the latest admitted user line and active task requirements need verbatim protection.
+ * Query their exact IDs; the ordinary rolling summary already sees its current execution history. */
+export function protectedSnapshot(events: EventLog, tasks: readonly Task[], latestUserId?: string): ContinuitySnapshot {
+	const through = events.lastSeq();
+	const start = Math.max(events.latest("chat_reset")?.seq ?? 0, events.latest("router_handoff")?.seq ?? 0);
+	const required = new Map<string, { ref: string; text: string; role: string }>();
+	const add = (ref: string | undefined, text: string, role: string) => {
+		if (!ref) throw Error("CONTINUITY_MISSING_REQUIRED_SOURCE");
+		required.set(ref, { ref, text, role });
 	};
-	return { asOfSeq, afterSeq: floor, userEvents, latestAdmitted, activeRevisions, activeGoals, gaps };
-}
-
-/** A small supplementary sample, never a replacement for the complete user cohort above. */
-export function collectSupportingEvidence(events: EventLog, store: TaskStore, afterSeq: number, asOfSeq: number) {
-	const records: { seq: number; kind: "assistant" | "tool"; ref: string; text: string; preview: boolean }[] = [];
+	if (latestUserId) {
+		const row = chatById(events, latestUserId, true, start);
+		const source = row && chat(row);
+		if (row && source?.role === "user" && modelVisible(source.status)) add(pointer("chat", row.seq, 0, source), source.text, "user");
+	}
+	const visible = new Map<string, boolean>();
+	function visibleQuote(quote: Task["quotes"][number]) {
+		if (!visible.has(quote.messageId)) {
+			const row = chatById(events, quote.messageId);
+			visible.set(quote.messageId, !row || modelVisible(chat(row)?.status));
+		}
+		return visible.get(quote.messageId)!;
+	}
+	for (const task of tasks) {
+		if (task.ended || task.archivedAt) continue;
+		const record = firstMatching(events.scan({ kinds: ["task_created","task_updated","task_input"], key: "task:" + task.id, reverse: true }), row => originalTask(row)?.id === task.id);
+		const ref = taskEvidenceRefs(record && { event: record, source: taskSource(originalTask(record)!) });
+		const protectQuote = (quote: Task["quotes"][number]) => {
+			if (quote.kind === "user" && visibleQuote(quote)) add(ref(quote), quote.text, "frozen user quote " + quote.messageId);
+		};
+		for (const quote of task.quotes) protectQuote(quote);
+		for (const input of task.inputs) {
+			if (input.quotes && !input.quotes.every(visibleQuote)) continue;
+			for (const quote of input.quotes ?? []) protectQuote(quote);
+			if (input.kind !== "answer" || !input.questionId) continue;
+			const answer = task.attentionHistory?.find(q => q.id === input.questionId)?.answer;
+			if (answer?.by === "user" && answer.text === input.body) {
+				// Delivery/read timestamps may have changed since the indexed input record.
+				const stored = record && originalTask(record)?.inputs.find(item => item.id === input.id && item.body === answer.text);
+				add(stored && ref(stored), answer.text, "user answer");
+			}
+		}
+	}
+	// The rolling compressor can cite a recent chat/tool pointer without reading the archive.
+	// Inspect at most 24 chat rows (including delivery updates), never the entire conversation.
+	const evidence: { ref: string; text: string; role: string }[] = [];
 	const seen = new Set<string>();
-	let omitted = 0;
 	let visited = 0;
-	for (const event of events.scan({ kinds: ["chat_message", "tool_activity"], afterSeq, toSeq: asOfSeq, reverse: true })) {
-		if (++visited > 256) break;
-		const source = chat(event);
-		if (source?.role === "assistant" && source.text && !seen.has(source.id)) {
-			seen.add(source.id);
-			if (records.length < 24)
-				records.push({
-					seq: event.seq,
-					kind: "assistant",
-					ref: pointer("chat", event.seq, 0, source),
-					text: clipText(source.text, 640),
-					preview: source.text.length > 640,
-				});
-			else omitted++;
-		}
-		const taskId =
-			event.kind === "tool_activity" && typeof event.data.taskId === "string" ? event.data.taskId : undefined;
-		const calls = taskId
-			? store.get(taskId)
-				? [event.data.call as ToolCall]
-				: []
-			: source?.role === "assistant" && Array.isArray(event.data.toolCalls)
-				? (event.data.toolCalls as ToolCall[])
-				: [];
-		for (const [index, call] of calls.entries()) {
-			if (!call || call.name === "record_read" || !call.output || seen.has(call.id)) continue;
-			seen.add(call.id);
-			if (records.length < 24)
-				records.push({
-					seq: event.seq,
-					kind: "tool",
-					ref: pointer("tool", event.seq, index, toolSource(call, taskId)),
-					text: clipText(call.output, 480),
-					preview: call.output.length > 480 || call.evidence?.coverage !== "retained",
-				});
-			else omitted++;
+	for (const row of events.scan({ kinds: ["chat_message"], afterSeq: start, reverse: true })) {
+		if (++visited > 24 || evidence.length >= 12) break;
+		const source = chat(row);
+		if (!source || seen.has(source.id)) continue;
+		seen.add(source.id);
+		if (!modelVisible(source.status)) continue;
+		const ref = pointer("chat", row.seq, 0, source);
+		if (!required.has(ref)) evidence.push({ ref, text: clipText(source.text, 640), role: source.role + " excerpt " + source.id });
+		if (evidence.length < 12 && source.role === "assistant" && Array.isArray(row.data.toolCalls)) {
+			const calls = row.data.toolCalls as ToolCall[];
+			const i = calls.findLastIndex(call => call.name !== "record_read" && !!call.output);
+			if (i >= 0) evidence.push({ ref: pointer("tool", row.seq, i, toolSource(calls[i])),
+				text: clipText(calls[i].output!, 480), role: "tool output excerpt" });
 		}
 	}
-	return {
-		records: records.reverse(),
-		omitted,
-		coverage:
-			"Samples up to 24 recent assistant/tool records within the last 256 chat/tool events since the checkpoint. Older records may not be counted; use record_read for full retained text.",
-	};
+	return { revision: "rally:" + through, through, requiredSources: [...required.values()], evidence: evidence.reverse() };
 }
 
 const Params = Type.Object(

@@ -9,7 +9,7 @@ import { ensureRallyDirs, resolveRallyPaths } from "../../../../src/main/paths.t
 import { EventLog } from "../../../../src/main/supervisor/event-log.ts";
 import { Relay } from "../../../../src/main/supervisor/relay.ts";
 import { TaskStore } from "../../../../src/main/supervisor/task-store.ts";
-import { contextContinuity } from "../../../../src/main/supervisor/context-coach.ts";
+import { contextContinuity, createHandoffCoach } from "../../../../src/main/supervisor/context-coach.ts";
 import { MainAgent } from "../../../../src/main/supervisor/main-agent.ts";
 import { defaultModel } from "../../../../src/shared/models.ts";
 import { createHarness, getMessageText } from "./harness.ts";
@@ -17,45 +17,43 @@ import { createHarness, getMessageText } from "./harness.ts";
 const clean: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close(); vi.unstubAllEnvs(); });
 
-async function host(withRelay = false) {
+async function host(withRelay = false, handoff?: { enabled?: boolean; compactions?: number; originalTokens?: number; cooldownMs?: number }) {
 	vi.stubEnv("PI_OFFLINE","1");
 	const provider = "router-switch-test", harness = await createHarness({provider,models:[{id:"mock",contextWindow:32768,maxTokens:2048}]});
 	clean.push(() => harness.cleanup());
 	const paths = resolveRallyPaths(join(harness.tempDir,"rally")); ensureRallyDirs(paths);
-	writeFileSync(join(paths.agentDir,"settings.json"), JSON.stringify({compaction:{enabled:false},retry:{enabled:false}}));
+	writeFileSync(join(paths.agentDir,"settings.json"), JSON.stringify({compaction:{enabled:false,handoff},retry:{enabled:false}}));
 	const models = new ModelStore(paths.modelsFile);
 	await models.save([{id:provider,name:"Offline",protocol:"messages",baseUrl:"http://localhost:0",apiKey:"faux",models:[defaultModel("mock")]}]);
 	(await models.whenReady())!.registerProvider(provider,{api:harness.faux.api,apiKey:"fixture",baseUrl:"http://localhost:0",models:harness.models.map(m=>({...m,type:"chat" as const}))});
 	models.setActive({provider,model:"mock",thinkingLevel:"off"});
 	const events = new EventLog(paths.eventsFile); clean.push(() => events.close());
 	const store = new TaskStore(events,paths.workspaceDir,() => {});
-	const continuity = contextContinuity({models,events,tasks:store,cwd:paths.mainCwd,agentDir:paths.agentDir,canRun:()=>true});
+	const continuity = contextContinuity({events,tasks:store,latestUserId:()=>main.recentQuoteIds()[0]});
+	const coach = vi.fn(createHandoffCoach({models,events,tasks:store,canRun:()=>true}));
 	const sideEffect = vi.fn(async () => ({content:[{type:"text" as const,text:"ok"}],details:{}}));
 	const schedules: {id:string;state:string}[] = [];
 	let relay: Relay | undefined;
-	const main = new MainAgent(paths,events,()=>{},{
-		models,continuity,customTools:[{name:"test_effect",label:"Fixture",description:"record a local fixture counter",parameters:Type.Object({}),execute:sideEffect},
+	let main:MainAgent;
+	const open = () => new MainAgent(paths,events,()=>{},{
+		models,continuity,handoffCoach:coach,segmentCompactions:1,memory:()=>"FRESH_LONG_TERM_MEMORY",customTools:[{name:"test_effect",label:"Fixture",description:"record a local fixture counter",parameters:Type.Object({}),execute:sideEffect},
 			...["task_dispatch","task_update","schedule_create","schedule_update","task_resume","task_approve","task_steer","task_answer","task_cancel","gate_decide"].map(name=>({name,label:name,description:"record a local fixture creation",parameters:Type.Object({quotes:Type.Array(Type.Object({id:Type.String()})),decision:Type.Optional(Type.String())}),execute:sideEffect}))],
 		handoffRuntime:()=>({tasks:[],jobs:[],operations:[],gates:[],schedules,inbox:main.handoffInbox(),relays:relay?.handoffState() ?? []}),
 		onRouterChanged:()=>relay?.routerChanged(), onAvailable:()=>relay?.available(),
 		onRelayRead:ids=>relay?.consumed(ids), onSettled:(aborted,ids)=>relay?.settled(aborted,ids),
 		beforeUserTurn:()=>relay?.prepareUserTurn() ?? Promise.resolve(),
-	}); clean.push(()=>main.dispose());
+	}); main=open(); clean.push(()=>main.dispose());
+	const reopen = async () => { await main.dispose(); main = open(); await main.start(); return main; };
 	const send = async (input:string, reply:string, check?:(text:string)=>void) => {
 		harness.setResponses([ctx=>{check?.(ctx.messages.map(getMessageText).join("\n"));return fauxAssistantMessage(reply);}]);
 		await main.send(input);
 		await vi.waitFor(()=>expect(main.state().messages.findLast(l=>l.role==="user"&&l.text===input)?.delivery?.status).toBe("done"));
 	};
-	const coachReply = () => harness.setResponses([ctx=>{
-		const user = ctx.messages.findLast(m=>m.role==="user")!;
-		const page = JSON.parse(getMessageText(user));
-		const refs = [...new Set<string>([...page.protectedRefs,...page.evidence.filter((s:{role:string})=>s.role==="user").map((s:{ref:string})=>s.ref)])];
-		return fauxAssistantMessage(JSON.stringify({reviewed:page.requiredReview,sections:{focus:[],requirements:[{text:"仅交付草稿，不要发送",refs}],decisions:[],open:[],lookup:[],state:[]}}));
-	}]);
+	const coachReply = () => harness.setResponses([fauxAssistantMessage(JSON.stringify({document:"仅交付草稿，不要发送"}))]);
 	await main.start();
 	if(withRelay){relay=new Relay(main,events,store); relay.start(); clean.push(()=>relay?.dispose());}
 	const session = () => (main as unknown as {session:AgentSession}).session;
-	return {main,events,paths,store,harness,session,sideEffect,send,coachReply,continuity,schedules,relay};
+	return {get main(){return main;},events,paths,store,harness,session,sideEffect,send,coachReply,coach,continuity,schedules,relay,reopen};
 }
 
 it("really changes the Pi session, fences its retired callbacks and tools, and preserves the next reply's constraints",async()=>{
@@ -84,7 +82,7 @@ it("really changes the Pi session, fences its retired callbacks and tools, and p
 	}
 	expect(sideEffect).not.toHaveBeenCalled();
 	await send("说说下一步。","核对草稿。",text=>{
-		expect(text).toContain("仅交付草稿，不要发送");expect(text).toContain("接续位置");expect(text).toContain("说说下一步。");
+		expect(text).toContain("仅交付草稿，不要发送");expect(text).toContain("接续位置");expect(text).toContain("说说下一步。");expect(text).toContain("FRESH_LONG_TERM_MEMORY");expect(text).not.toContain("知道了。");
 	});
 	expect(main.state().messages.filter(l=>l.role==="assistant").map(l=>l.text)).toEqual(["知道了。","核对草稿。"]);
 	const fresh = main.state().messages.findLast(l=>l.role==="user")!;
@@ -101,13 +99,13 @@ it("really changes the Pi session, fences its retired callbacks and tools, and p
 
 });
 
-it("keeps the old writer serving during reconstruction and rejects the stale candidate on a user correction",async()=>{
-	const {main,events,session,send,continuity} = await host();
+it("keeps the old writer serving during preparation and rejects the stale candidate on a user correction",async()=>{
+	const {main,events,session,send,coach} = await host();
 	await send("第一版要求","已记下。");
-	const old = session(), rebuild = continuity.rebuild!;
+	const old = session();
 	let entered!:()=>void, finish!:()=>void;
 	const started = new Promise<void>(r=>{entered=r;}), barrier=new Promise<void>(r=>{finish=r;});
-	continuity.rebuild=async request=>{entered();await barrier;request.signal.throwIfAborted();return rebuild(request);};
+	coach.mockImplementationOnce(async request=>{entered();await barrier;request.signal.throwIfAborted();return "outdated";});
 	const pending = main.handoff();
 	await started;
 	try {await send("改为先停下。","已停止。");} finally {finish();}
@@ -122,7 +120,7 @@ it("leaves the previous Router unchanged when the final projection exceeds the r
 	const previous = session();
 	// Coach output is tiny. The host facts in the candidate still count against the total.
 	for(let n=0;n<8000;n++) schedules.push({id:"S-"+n,state:"enabled:123"});
-	coachReply(); await expect(main.handoff()).rejects.toThrow(/CONTINUITY_BUDGET/);
+	coachReply(); await expect(main.handoff()).rejects.toThrow(/HANDOFF_BUDGET|CONTINUITY_BUDGET/);
 	expect(events.ofKind("router_handoff")).toHaveLength(0);expect(session()).toBe(previous);
 });
 
@@ -141,12 +139,128 @@ it("restages an already-submitted notice on the new Router without an extra turn
 });
 
 it("keeps a user-initiated stop effective during candidate generation",async()=>{
-	const {main,events,session,send,continuity}=await host();
+	const {main,events,session,send,coach}=await host();
 	await send("只写草稿","好。");
 	const old=session();const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-	continuity.rebuild=async request=>{started.resolve();await release.promise;request.signal.throwIfAborted();throw Error("expected cancelled rebuild");};
+	coach.mockImplementationOnce(async request=>{started.resolve();await release.promise;request.signal.throwIfAborted();throw Error("expected cancelled Coach");});
 	const attempting=main.handoff();await started.promise;
 	try{await main.abort();}finally{release.resolve();}
 	await expect(attempting).rejects.toThrow();expect(session()).toBe(old);
 	expect(main.state().inboxPaused).toBe(true);expect(events.ofKind("router_handoff")).toHaveLength(0);
+});
+
+it("switches on the fifth actual successful compaction across physical rotations and restart; initializes a clean execution", async()=>{
+	const h = await host();
+	const before = h.session().sessionManager.getSessionId();
+	for (let n=1;n<=5;n++) {
+		await h.send("work-"+n, "PRIVATE_OLD_REPLY_"+n);
+		h.harness.setResponses([ctx=>{
+			const page=JSON.parse(getMessageText(ctx.messages.findLast(m=>m.role==="user")));
+			return fauxAssistantMessage(JSON.stringify({sections:{focus:[{text:"PRIVATE_OLD_SUMMARY_"+n,refs:page.required.map((s:{ref:string})=>s.ref)}],requirements:[],state:[],decisions:[],open:[],lookup:[]}}));
+		}, ...(n===5 ? [fauxAssistantMessage(JSON.stringify({document:"KEEP_GOAL; only the working note."}))] : [])]);
+		expect(await h.main.reset()).toBe(true);
+		if(n<5) expect(h.events.ofKind("router_handoff")).toHaveLength(0);
+		if(n===3) await h.reopen();
+	}
+	await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
+	expect(h.coach).toHaveBeenCalledOnce();
+	expect(h.events.ofKind("segment_rotated").length).toBeGreaterThanOrEqual(5);
+	expect(h.session().sessionManager.getSessionId()).not.toBe(before);
+	expect(h.coach.mock.calls[0][0].messages.some(m=>m.role==="compactionSummary")).toBe(true);
+	await h.send("NEW_TURN", "NEXT", text=>{
+		expect(text).toContain("KEEP_GOAL");expect(text).toContain("FRESH_LONG_TERM_MEMORY");
+		expect(text).not.toMatch(/PRIVATE_OLD_(?:SUMMARY|REPLY)|work-[1-5]/);
+	});
+	const usage=h.events.latest("router_usage")!.data;
+	expect(usage).toMatchObject({epoch:1,compactions:0});expect(usage.originalTokens).toBeLessThan(100);
+});
+
+it("uses newly admitted tokens (not full provider inputs); persists the failed attempt and requires both cooldown and additional work",async()=>{
+	const h=await host(false,{originalTokens:30,cooldownMs:60000});
+	h.coach.mockRejectedValueOnce(Error("offline fixture failure")).mockResolvedValue("retry note");
+	await h.send("BIG_PLAIN".repeat(42),"ok");
+	await vi.waitFor(()=>expect(h.coach).toHaveBeenCalledTimes(1));
+	expect(h.events.ofKind("router_handoff")).toHaveLength(0);
+	const saved=h.events.latest("router_usage")!.data;expect(saved.compactions).toBe(0);
+	// Restart on the same disk: the original writer is retained, and the unchanged attempt cannot loop.
+	await h.reopen();
+	h.main.available();expect(h.coach).toHaveBeenCalledTimes(1);
+	const expired=vi.spyOn(Date,"now").mockReturnValue(Number((saved.attempt as {retryAfter:number}).retryAfter)+1);
+	try { h.main.available(); await new Promise(r=>setImmediate(r)); expect(h.coach).toHaveBeenCalledTimes(1); } finally {expired.mockRestore();}
+	await h.send("new progress while cooling", "still old writer");
+	expect(h.coach).toHaveBeenCalledTimes(1);
+	const after=h.events.latest("router_usage")!.data;
+	expect(Number(after.originalTokens)-Number(saved.originalTokens)).toBeLessThan(50);
+	const time=vi.spyOn(Date,"now").mockReturnValue(Number((after.attempt as {retryAfter:number}).retryAfter)+1);
+	try {
+		h.main.available();
+		await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
+		expect(h.coach).toHaveBeenCalledTimes(2);
+		for(let n=0;n<3;n++)h.main.available();
+		expect(h.coach).toHaveBeenCalledTimes(2);
+	} finally {time.mockRestore();}
+});
+
+it("catches committed Pi entries written after the last journal cursor, once, when the process restarts",async()=>{
+	const h=await host(false,{originalTokens:50});
+	h.coach.mockResolvedValue("catch-up note");
+	await h.send("small","ack");
+	const prior=h.events.latest("router_usage")!.data;
+	const manager=h.session().sessionManager;
+	manager.appendMessage({role:"user",content:"q".repeat(500),timestamp:Date.now()});
+	// Simulate process exit after Pi persisted the original but before an agent_settled callback.
+	await h.reopen(); await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
+	expect(h.coach).toHaveBeenCalledOnce();
+	const totals=h.events.ofKind("router_usage").filter(e=>e.data.epoch===0).at(-1)!.data;
+	expect(totals.originalTokens).toBe(Number(prior.originalTokens)+125);
+	await h.reopen();h.main.available();expect(h.coach).toHaveBeenCalledOnce();
+});
+
+it("does not launch a Coach if the attempt cannot be journaled, and keeps serving user input",async()=>{
+	const h=await host(false,{originalTokens:8});
+	const append=h.events.append.bind(h.events);
+	const writer=vi.spyOn(h.events,"append").mockImplementation((kind,data)=>{
+		if(kind==="router_usage" && data.attempt) throw Error("fixture storage unavailable");
+		return append(kind,data);
+	});
+	try {
+		await h.send("qualifies for automatic handoff","still old writer");
+		h.main.available();h.main.available();
+		await h.send("continue","ack");
+		expect(h.coach).not.toHaveBeenCalled();
+		expect(h.events.ofKind("router_handoff")).toHaveLength(0);
+		expect(writer.mock.calls.filter(([kind,data])=>kind==="router_usage" && data.attempt)).toHaveLength(1);
+	} finally {writer.mockRestore();}
+});
+
+it("restores a fifth compaction committed before its callback without counting old compactions or seed twice",async()=>{
+	const h=await host();h.coach.mockResolvedValue("recovered");
+	await h.send("old work","ack");
+	const manager=h.session().sessionManager;
+	for (let n=0;n<5;n++) manager.appendCompaction("past summary "+n,null,80);
+	await h.reopen();await vi.waitFor(()=>expect(h.events.ofKind("router_handoff")).toHaveLength(1));
+	expect(h.events.ofKind("router_usage").filter(e=>e.data.epoch===0).at(-1)?.data.compactions).toBe(5);
+	await h.reopen();h.main.available();expect(h.coach).toHaveBeenCalledOnce();
+});
+
+it("actual next Router request keeps the normal system, live memory and tools, not old tool output, prior replies or a chat tail",async()=>{
+	const h=await host();
+	const file=join(h.paths.mainCwd,"clean-input-fixture.txt");
+	writeFileSync(file,"OLD_TOOL_OUTPUT_SENTINEL");
+	h.harness.setResponses([fauxAssistantMessage(fauxToolCall("read",{path:file}),{stopReason:"toolUse"}),
+		ctx=>{expect(ctx.messages.filter(m=>m.role==="toolResult").map(getMessageText).join("")).toContain("OLD_TOOL_OUTPUT_SENTINEL");return fauxAssistantMessage("OLD_REPLY_SENTINEL");}]);
+	await h.main.send("OLD_REQUIREMENT_SENTINEL");
+	await vi.waitFor(()=>expect(h.main.state().messages.at(-1)?.text).toBe("OLD_REPLY_SENTINEL"));
+	h.coach.mockResolvedValue("NEW_HOST_NOTE");await h.main.handoff();
+	h.harness.setResponses([ctx=>{
+		const system=ctx.messages.filter(m=>m.role==="system");
+		expect(system.length).toBeGreaterThan(0);expect(JSON.stringify(system)).toContain("task_dispatch");
+		expect(ctx.messages.filter(m=>m.role==="toolResult")).toHaveLength(0);
+		const text=ctx.messages.map(getMessageText).join("");
+		expect(text).toContain("NEW_HOST_NOTE");expect(text).toContain("FRESH_LONG_TERM_MEMORY");
+		expect(text).not.toMatch(/OLD_(TOOL_OUTPUT|REPLY|REQUIREMENT)_SENTINEL/);
+		return fauxAssistantMessage("new reply");
+	}]);
+	await h.main.send("continue after handoff");
+	await vi.waitFor(()=>expect(h.main.state().messages.at(-1)?.text).toBe("new reply"));
 });

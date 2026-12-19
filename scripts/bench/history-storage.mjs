@@ -6,7 +6,6 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, stat
 import { cpus, platform, release, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 
 const DAY = 86_400_000;
@@ -114,93 +113,7 @@ async function seed(root, home, days) {
 	return disk(paths.home);
 }
 
-async function prepareContinuity(root, models, paths) {
-	const { registerFauxProvider, fauxAssistantMessage } = await importFrom(root, "packages/ai/dist/compat.js");
-	const { defaultModel } = await importFrom(root, "src/shared/models.ts");
-	const provider = "offline-continuity-bench";
-	const faux = registerFauxProvider({ provider, models: [{ id: "main", contextWindow: 131072, maxTokens: 8192 }] });
-	await models.save([{ id: provider, name: "Offline fixture", protocol: "messages", baseUrl: "http://127.0.0.1:0", apiKey: "fixture", models: [defaultModel("main")] }]);
-	const runtime = await models.whenReady();
-	runtime.registerProvider(provider, { api: faux.api, apiKey: "fixture", baseUrl: "http://127.0.0.1:0",
-		models: faux.models.map(model => ({ ...model, type: "chat" })) });
-	models.setActive({ provider, model: "main", thinkingLevel: "off" });
-	writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false } }));
-	return { faux, fauxAssistantMessage, model: provider + "/main" };
-}
-
-async function measureContinuity(root, supervisor, paths, fixture, { faux, fauxAssistantMessage, model }) {
-	const { contextContinuity } = await importFrom(root, "src/main/supervisor/context-coach.ts");
-	const { main, models, events, store } = supervisor;
-	const measure = async fn => { const start = performance.now(); const value = await fn(); return { ms: elapsed(start), value }; };
-	const anchors = fixture.probes;
-	assert.equal(main.state().model, model, main.state().notice);
-
-	const exact = await measure(() => main.search({ id: anchors[0].id }));
-	assert.equal(exact.value.messages[0].text, anchors[0].text);
-	const around = await measure(() => main.search({ aroundId: anchors[1].id }));
-	assert.ok(around.value.messages.some(item => item.id === anchors[1].id));
-	let queryPages = 0;
-	const keyword = await measure(() => {
-		let cursor, result;
-		do {
-			queryPages++;
-			assert.ok(queryPages < 100);
-			result = main.search({ query: "chat-user-1\n", cursor });
-			cursor = result.next;
-		} while (cursor && !result.messages.some(item => item.id === anchors[0].id));
-		return result.messages;
-	});
-	assert.ok(keyword.value.some(item => item.id === anchors[0].id));
-
-	const inputText = "验收：只做本地离线整理，禁止发送。";
-	faux.setResponses([fauxAssistantMessage("本轮离线工作已闭合。")]);
-	await main.send(inputText);
-	for (let i = 0; i < 400; i++) {
-		if (!main.isBusy() && main.state().messages.some(line => line.text === inputText && line.delivery?.status === "done")) break;
-		await sleep(10);
-	}
-	assert.ok(main.state().messages.some(line => line.text === inputText && line.delivery?.status === "done"), JSON.stringify({ notice: main.state().notice, inboxPaused: main.state().inboxPaused, inactivity: main.state().inactivity, tail: main.state().messages.slice(-4).map(({ id, role, text, delivery }) => ({ id, role, text: text.slice(0, 100), delivery })) }));
-	const userBody = context => {
-		const content = context.messages.findLast(message => message.role === "user")?.content;
-		return typeof content === "string" ? content : content?.flatMap(item => item.type === "text" ? [item.text] : []).join("");
-	};
-	const draft = refs => ({
-		focus: [],
-		requirements: refs.map(ref => ({ text: "核对现行要求", refs: [ref] })),
-		state: [], decisions: [], open: [], lookup: [],
-	});
-	faux.setResponses([context => {
-		const request = JSON.parse(userBody(context));
-		const required = request.required.find(item => item.text === inputText);
-		assert.ok(required);
-		return fauxAssistantMessage(JSON.stringify({ sections: draft(request.required.map(item => item.ref)) }));
-	}]);
-	const compaction = await measure(() => main.reset());
-	assert.equal(compaction.value, true, main.state().notice);
-
-	const continuity = contextContinuity({ models, events, tasks: store, cwd: paths.mainCwd, agentDir: paths.agentDir, canRun: () => true });
-	const answer = context => {
-		const request = JSON.parse(userBody(context));
-		return fauxAssistantMessage(JSON.stringify({ sections: draft(request.protectedRefs), reviewed: request.requiredReview }));
-	};
-	// All historical user events are examined; the fake deterministic provider incurs no network/model latency.
-	const snapshot = await measure(() => continuity.readSnapshot());
-	assert.ok(snapshot.value.evidence.length >= fixture.days * PER_DAY);
-	faux.setResponses(Array(1024).fill(answer));
-	const rebuilt = await measure(() => continuity.rebuild({ since: 0, snapshot: snapshot.value,
-		summaryBudget: 4096, indexBudget: 1024, signal: new AbortController().signal, recursiveDepth: 3 }));
-	assert.equal(rebuilt.value.coverage.through, snapshot.value.through);
-	assert.ok(rebuilt.value.coverage.reviewed >= fixture.days * PER_DAY);
-	faux.setResponses(Array(1024).fill(answer));
-	const handoff = await measure(() => main.handoff());
-	assert.equal(main.state().conversation.id, CONVERSATION);
-	assert.equal(main.search({ id: anchors[0].id }).messages[0].text, anchors[0].text);
-	return { compactionMs: compaction.ms, snapshotMs: snapshot.ms, rebuildMs: rebuilt.ms, handoffMs: handoff.ms,
-		reviewed: rebuilt.value.coverage.reviewed, batches: rebuilt.value.coverage.batches.length,
-		searchMs: { exact: exact.ms, around: around.ms, keywordAllPages: keyword.ms }, queryPages };
-}
-
-async function measure(root, home, continuity = false) {
+async function measure(root, home) {
 	const { resolveRallyPaths } = await importFrom(root, "src/main/paths.ts");
 	const { Supervisor } = await importFrom(root, "src/main/supervisor/index.ts");
 	const { readRecord } = await importFrom(root, "src/main/supervisor/record-evidence.ts");
@@ -213,9 +126,7 @@ async function measure(root, home, continuity = false) {
 	const start = performance.now();
 	const supervisor = new Supervisor(paths, { emitChat() {}, emitTask() {}, inactivityNow: () => EPOCH });
 	const constructorMs = elapsed(start);
-	let fixtureModel;
 	try {
-		if (continuity) fixtureModel = await prepareContinuity(root, supervisor.models, paths);
 		await supervisor.start();
 		const startupMs = elapsed(start);
 		assert.equal(supervisor.events.warnings.length, 0);
@@ -253,9 +164,8 @@ async function measure(root, home, continuity = false) {
 		}
 		recordReadMs.oldestWorkerTool = elapsed(toolStart);
 		assert.equal(toolBody, probe.text);
-		return { constructorMs, startupMs, idle, ready, hotChatRows, recordReadMs,
-			...(fixtureModel ? { continuity: await measureContinuity(root, supervisor, paths, fixture, fixtureModel) } : {}) };
-	} finally { await supervisor.dispose(); fixtureModel?.faux.unregister(); }
+		return { constructorMs, startupMs, idle, ready, hotChatRows, recordReadMs };
+	} finally { await supervisor.dispose(); }
 }
 
 function child(mode, root, home, days = 0) {
@@ -266,7 +176,7 @@ function child(mode, root, home, days = 0) {
 		PI_OFFLINE: "1", CI: "1", NO_COLOR: "1" };
 	const result = spawnSync(process.execPath,
 		["--conditions=source", "--expose-gc", self, "__child", mode, root, home, String(days)],
-		{ cwd: root, env, encoding: "utf8", timeout: mode === "continuity" ? 300_000 : 180_000 });
+		{ cwd: root, env, encoding: "utf8", timeout: 180_000 });
 	if (result.status !== 0 || result.error) throw new Error(`${mode} failed: ${result.error ?? result.status}\n${result.stderr}\n${result.stdout}`);
 	const line = result.stdout.split("\n").find(line => line.startsWith("BENCHMARK_RESULT "));
 	assert.ok(line, result.stdout);
@@ -275,11 +185,11 @@ function child(mode, root, home, days = 0) {
 
 if (process.argv[2] === "__child") {
 	const [, , , mode, root, home, days] = process.argv;
-	console.log("BENCHMARK_RESULT " + JSON.stringify(await (mode === "seed" ? seed(root, home, Number(days)) : measure(root, home, mode === "continuity"))));
+	console.log("BENCHMARK_RESULT " + JSON.stringify(await (mode === "seed" ? seed(root, home, Number(days)) : measure(root, home))));
 } else {
 	const { values } = parseArgs({ options: {
 		base: { type: "string" }, candidate: { type: "string" }, days: { type: "string", default: "1,30,90" },
-		runs: { type: "string", default: "3" }, "baseline-only": { type: "boolean" }, "candidate-only": { type: "boolean" }, continuity: { type: "boolean" },
+		runs: { type: "string", default: "3" }, "baseline-only": { type: "boolean" }, "candidate-only": { type: "boolean" },
 	} });
 	assert.ok(values.base, "Usage: node scripts/bench/history-storage.mjs --base /checkout-at-8222697 [--candidate /checkout] [--days 1,30,90] [--runs 3]");
 	assert.ok(!(values["baseline-only"] && values["candidate-only"]));
@@ -309,7 +219,7 @@ if (process.argv[2] === "__child") {
 					const firstDisk = disk(join(home, ".rally"));
 					// A sidecar can fingerprint the original inode. Reopen the same directory
 					// in a new process rather than copying a prepared sidecar to another inode.
-					const restart = child(values.continuity ? "continuity" : "measure", root, home);
+					const restart = child("measure", root, home);
 					row.samples[label].push({ first: { ...first, disk: firstDisk },
 						restart: { ...restart, disk: disk(join(home, ".rally")) } });
 					rmSync(home, { recursive: true, force: true });

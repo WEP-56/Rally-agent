@@ -41,32 +41,22 @@ describe("coach production sessions with offline provider", () => {
     supervisor.coachSettings.update({ enabled: true, model: { provider: "coach-test", model: "coach", thinkingLevel: "off" }, ideasPerDay: 0 });
     return { supervisor, harness, paths, now, open, advance: (ms: number) => { now += ms; } };
   }
-  it("rebuilds the Router from raw multi-day evidence without invoking the memory coach or tools", async () => {
+  it("ordinary compression keeps the latest correction without waking either Coach", async () => {
     const { supervisor, harness, paths, advance } = await setup(2048);
-    // Start with a real message saved before the daily memory coach's window.
     advance(48 * 60 * 60_000);
-    const originalText = "我在做 Rally，想看看界面还能怎样改善";
     const latest = "更正：不要发群，只写草稿";
-    let rebuilds = 0;
+    let compactions = 0;
     for (let round = 1; round <= 4; round++) {
       harness.setResponses([
         fauxAssistantMessage(`收到第 ${round} 轮修订`),
         context => {
+          compactions++;
+          expect(getCurrentTools(context.messages)).toEqual([]);
           const input = JSON.parse(getMessageText(context.messages.findLast(message => message.role === "user")));
-          const refs = input.protectedRefs ?? input.required.map((source: {ref: string}) => source.ref);
-          if (input.requiredReview) {
-            rebuilds++;
-            expect(getCurrentTools(context.messages)).toEqual([]);
-            expect(input.evidence.some((item: {text: string}) => item.text === originalText)).toBe(true);
-            expect(input.evidence.some((item: {text: string}) => item.text === latest)).toBe(true);
-            expect(getMessageText(context.messages.findLast(message => message.role === "user"))).not.toContain("OUTDATED_ROUND_SENTINEL");
-            expect(input.coveredSince).toBe(0);
-            expect(input.summaryBudget).toBeLessThan(2048);
-          }
+          const refs = input.required.map((source: { ref: string }) => source.ref);
+          if (round === 4) expect(input.required.some((item: { text: string }) => item.text === latest)).toBe(true);
           return fauxAssistantMessage(JSON.stringify({
-            sections: { focus: [{ text: input.requiredReview ? "已回源：只保留草稿，不发群" : "OUTDATED_ROUND_SENTINEL", refs }],
-              requirements: [], state: [], decisions: [], open: [], lookup: [] },
-            ...(input.requiredReview ? { reviewed: input.requiredReview } : {}),
+            sections: { focus: [{ text: `第 ${round} 轮工作摘要`, refs }], requirements: [], state: [], decisions: [], open: [], lookup: [] },
           }));
         },
       ]);
@@ -78,15 +68,15 @@ describe("coach production sessions with offline provider", () => {
       });
       expect(await supervisor.main.reset(), supervisor.main.state().messages.at(-1)?.text).toBe(true);
     }
-    expect(rebuilds).toBe(1);
+    expect(compactions).toBe(4);
     expect(supervisor.events.ofKind("coach_run")).toHaveLength(0);
-    expect(supervisor.store.list()).toEqual([]);
+    expect(supervisor.events.ofKind("router_handoff")).toHaveLength(0);
     const entries = readdirSync(paths.sessionsMainDir).filter(name => name.endsWith(".jsonl"))
       .flatMap(name => readFileSync(join(paths.sessionsMainDir, name), "utf8").trim().split("\n").map(line => JSON.parse(line)));
-    expect(entries.filter(entry => entry.type === "compaction").at(-1)).toMatchObject({
-      summary: expect.stringContaining("已回源：只保留草稿，不发群"),
-      details: {continuity: {depth: 0, total: 4, verifiedThrough: expect.any(Number)}},
-    });
+    const checkpoint = entries.filter(entry => entry.type === "compaction").at(-1);
+    expect(checkpoint).toMatchObject({ summary: expect.stringContaining(latest), details: { continuity: { total: 4 } } });
+    expect(checkpoint.details.continuity).not.toHaveProperty("depth");
+    expect(checkpoint.details.continuity).not.toHaveProperty("coverage");
   });
   it("persists validated settings", async () => {
     const { paths, supervisor } = await setup();

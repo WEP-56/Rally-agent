@@ -79,9 +79,7 @@ import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	buildContinuityRequest,
 	type ContinuityCompactionHost,
-	type ContinuityDraft,
 	type ContinuityPlan,
-	type ContinuityRebuildRequest,
 	continuityProjection,
 	getContinuityBudgets,
 	prepareContinuity,
@@ -2993,10 +2991,7 @@ export class AgentSession {
 		const manager = this.sessionManager;
 		const leaf = manager.getLeafId();
 		const queued = [...this.getPendingCustomMessages(), ...this.agent.peekQueuedMessages()];
-		const since = plan.previous?.verifiedThrough;
-		let verifiedRefs = plan.previous?.verifiedRefs;
-		const priorVerifiedRefs = verifiedRefs;
-		const snapshot = structuredClone(host.readSnapshot(since, priorVerifiedRefs));
+		const snapshot = structuredClone(host.readSnapshot());
 		const assertCurrent = () => {
 			signal.throwIfAborted();
 			const nowQueued = [...this.getPendingCustomMessages(), ...this.agent.peekQueuedMessages()];
@@ -3006,107 +3001,72 @@ export class AgentSession {
 				this.model !== model ||
 				nowQueued.length !== queued.length ||
 				nowQueued.some((value, i) => value !== queued[i]) ||
-				(host.currentRevision?.() ?? host.readSnapshot(since, priorVerifiedRefs).revision) !== snapshot.revision
+				(host.currentRevision?.() ?? host.readSnapshot().revision) !== snapshot.revision
 			)
 				throw new Error("CONTINUITY_STALE: new input or runtime revision; keeping old projection");
 		};
 		const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
 		const budgets = getContinuityBudgets(plan, host, model, reserve, snapshot.requiredSources);
-		const required = new Set(snapshot.requiredSources.map((source) => source.ref));
-		const evidence = (snapshot.evidence ?? []).filter((source) => !required.has(source.ref));
-		const input: ContinuityRebuildRequest = {
-			snapshot,
-			since,
-			verifiedRefs: priorVerifiedRefs ?? [],
-			evidence,
-			previousSummary: plan.previousSummary,
+		const input = { snapshot, summaryBudget: budgets.summary, indexBudget: budgets.index };
+		const request = await this._getSummarizationRequestAuth(model, signal);
+		const { context, maxTokens, allowedRefs } = buildContinuityRequest(
+			plan,
+			input,
+			request.model,
+			customInstructions,
+		);
+		assertCurrent();
+		const policy = this._retryPolicy();
+		const response = await retryAssistantCall(
+			async () =>
+				(
+					await this.agent.streamFunction(request.model, context, {
+						signal,
+						apiKey: request.apiKey,
+						headers: request.headers,
+						env: request.env,
+						cacheRetention: "none",
+						maxTokens,
+						...(policy.enabled && { maxRetries: 0 }),
+						onPayload: (payload, routedModel) => {
+							const size = Math.max(
+								estimateRequestInput(context.messages, routedModel),
+								estimateProviderInput(payload),
+							);
+							if (
+								routedModel.contextWindow > 0 &&
+								size + (providerOutputLimit(payload) ?? maxTokens) > routedModel.contextWindow
+							) {
+								throw new Error("SUMMARY_BUDGET_EXCEEDED: candidate provider request over budget");
+							}
+						},
+					})
+				).result(),
+			policy,
 			signal,
-			summaryBudget: budgets.summary,
-			indexBudget: budgets.index,
-		};
-		let depth = plan.previous ? plan.previous.depth + 1 : plan.previousSummary ? 1 : 0;
-		let verifiedThrough = since;
-		let rendered: ReturnType<typeof renderContinuityDraft> | undefined;
-		let coverage: ContinuityDraft["coverage"];
-		let usage: Usage | undefined;
-		if (depth >= 3 && host.rebuild && !snapshot.incomplete) {
-			try {
-				const rebuilt = await host.rebuild(input);
-				if (rebuilt) {
-					rendered = renderContinuityDraft(rebuilt, input, [...snapshot.requiredSources, ...evidence], model);
-					depth = 0;
-					verifiedThrough = snapshot.through;
-					verifiedRefs = rendered.criticalRefs;
-					coverage = rebuilt.coverage;
-				}
-			} catch {
-				// A failed rebuild never replaces the projection or resets semantic depth.
-			}
-			assertCurrent();
-		}
-		if (!rendered) {
-			if (depth >= 5)
-				throw new Error("CONTINUITY_REBUILD_REQUIRED: keeping original context until evidence is verified");
-			const request = await this._getSummarizationRequestAuth(model, signal);
-			const { context, maxTokens, admitted } = buildContinuityRequest(
-				plan,
-				input,
-				request.model,
-				customInstructions,
-			);
-			assertCurrent();
-			const policy = this._retryPolicy();
-			const response = await retryAssistantCall(
-				async () =>
-					(
-						await this.agent.streamFunction(request.model, context, {
-							signal,
-							apiKey: request.apiKey,
-							headers: request.headers,
-							env: request.env,
-							cacheRetention: "none",
-							maxTokens,
-							...(policy.enabled && { maxRetries: 0 }),
-							onPayload: (payload, routedModel) => {
-								const size = Math.max(
-									estimateRequestInput(context.messages, routedModel),
-									estimateProviderInput(payload),
-								);
-								if (
-									routedModel.contextWindow > 0 &&
-									size + (providerOutputLimit(payload) ?? maxTokens) > routedModel.contextWindow
-								) {
-									throw new Error("SUMMARY_BUDGET_EXCEEDED: candidate provider request over budget");
-								}
-							},
-						})
-					).result(),
-				policy,
-				signal,
-				this._summarizationRetryCallbacks({ source: "compaction", reason }),
-			);
-			if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall"))
-				throw new Error("CONTINUITY_INVALID: incomplete candidate response");
-			rendered = renderContinuityDraft(readContinuityDraft(contentText(response.content)), input, admitted, model);
-			usage = response.usage;
-		}
+			this._summarizationRetryCallbacks({ source: "compaction", reason }),
+		);
+		if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall"))
+			throw new Error("CONTINUITY_INVALID: incomplete candidate response");
+		const rendered = renderContinuityDraft(
+			readContinuityDraft(contentText(response.content)),
+			input,
+			allowedRefs,
+			model,
+		);
 		const projected = continuityProjection(plan, rendered.summary);
 		const transformed = (await host.previewContext?.(projected, signal)) ?? projected;
 		await this.validateContinuityProjection(transformed, model);
 		return {
 			assertCurrent,
 			summary: rendered.summary,
-			usage,
+			usage: response.usage,
 			details: {
 				continuity: {
-					depth,
-					total: (plan.previous?.total ?? plan.baselineTotal) + 1,
+					total: plan.previousTotal + 1,
 					through: snapshot.through,
-					verifiedThrough,
-					verifiedRefs,
 					refs: rendered.refs,
 					appendixOffset: rendered.appendixOffset,
-					...(coverage && { coverage }),
 				},
 			},
 		};

@@ -1,150 +1,127 @@
-import { describe, expect, it } from "vitest";
-import type { ContinuityCompactionHost, ContinuityDraft } from "../../src/index.ts";
-import { buildRouterHandoff, renderRouterHandoff } from "../../../../src/main/supervisor/router-handoff-document.ts";
+import { join } from "node:path";
+import { fauxAssistantMessage, getCurrentTools } from "@rally/ai";
+import { describe, expect, it, vi } from "vitest";
+import { createHarness, getMessageText } from "./harness.ts";
+import { ModelStore } from "../../../../src/main/model-store.ts";
+import { EventLog } from "../../../../src/main/supervisor/event-log.ts";
+import { TaskStore } from "../../../../src/main/supervisor/task-store.ts";
+import { chatEvidence } from "../../../../src/main/supervisor/record-evidence.ts";
+import { createHandoffCoach } from "../../../../src/main/supervisor/context-coach.ts";
+import { buildRouterHandoff, renderRouterHandoff, type HandoffCoachInput } from "../../../../src/main/supervisor/router-handoff-document.ts";
+import { defaultModel } from "../../../../src/shared/models.ts";
 
-const ref = "chat:3:0:" + "6".repeat(64);
-const prior = "chat:1:0:" + "5".repeat(64);
-const original = "草稿".repeat(1500);
-function fixture() {
-	const evidence = [
-		{ ref, text: original, role: "user" },
-		{ ref: prior, text: "只交本地文件", role: "user" },
-	];
-	const snap = { through: 4, revision: "r:4", requiredSources: [evidence[0]], evidence };
-	const coverage = { since: 1, through: 4, batches: [{ units: 2, digest: "b".repeat(64) }], reviewed: 2 };
-	const draft: ContinuityDraft & { coverage: typeof coverage; runtime?: unknown } = {
-		coverage,
-		sections: {
-			focus: [{ text: "接续本地草稿", refs: [prior] }],
-			requirements: [{ text: "不要发送", refs: [ref] }],
-			state: [],
-			decisions: [],
-			open: [],
-			lookup: [],
-		},
-		runtime: { gates: [{ id: "invented-approval", state: "approved" }] },
-	};
-	const host: ContinuityCompactionHost = { readSnapshot: () => snap, rebuild: async () => draft };
-	const input = {
-		logicalId: "main",
-		baseEpoch: 1,
-		asOfSeq: 4,
-		since: 0,
-		continuity: host,
-		verifiedRefs: [prior],
-		signal: new AbortController().signal,
-		budget: { summary: 256, index: 128 },
-		runtime: {
-			tasks: [{ id: "T1", runId: "R1", state: "working" }],
-			gates: [{ id: "G1", taskId: "T1", state: "pending" }],
-			operations: [{ id: "O1", state: "unknown", taskId: "T1", runId: "R1", args: "sensitive-args" }],
-			inbox: [{ id: "#4", state: "queued", body: "withdrawn-body" }],
-			relays: [],
-			schedules: [],
-		},
-	};
-	return { draft, input, snap };
+function fixture(): HandoffCoachInput {
+	return { messages: [{role:"compactionSummary", summary:"工作摘要，热点索引 #7", tokensBefore:1234, timestamp:1},
+		{role:"user", content:"修订：只保留本地草稿",timestamp:2}],
+		signal:new AbortController().signal, budget:{summary:1024,index:256}, runtime:{tasks:[],
+			operations:[{id:"op",state:"unknown"},{id:"old-op",state:"succeeded"}],gates:[],relays:[],inbox:[],schedules:[]} };
 }
-
-describe("Router Handoff evidence and read-only seed", () => {
-	it("carries host facts + exact sources once, without mutable inbox payloads or model-supplied authority", async () => {
-		const { input } = fixture();
-		const doc = await buildRouterHandoff(input);
+describe("handoff-only Coach and clean note", () => {
+	it("passes live runtime facts, only renders the new handoff note, never copies previous chat or source proofs", async () => {
+		const raw = fixture();
+		raw.runtime.inbox.push({id:"#8",state:"queued",body:"PRIVATE-QUEUED"} as {id:string;state:string});
+		const coach = vi.fn(async (request: HandoffCoachInput) => {
+			expect(request.runtime.operations).toEqual([{id:"op",state:"unknown"}]);
+			expect(request.messages).toEqual(raw.messages);
+			expect(JSON.stringify(request.runtime)).not.toMatch(/PRIVATE-QUEUED|old-op/);
+			return "等用户验收。原始要求可查 #7。";
+		});
+		const doc = await buildRouterHandoff({...raw, coach, logicalId:"main", baseEpoch:1, asOfSeq:10});
 		const view = renderRouterHandoff(doc);
-		expect(doc.header).toMatchObject({ logicalId: "main", baseEpoch: 1, asOfSeq: 4, coveredSince: 1 });
-		expect(doc.checks.verifiedRefs).toContain(ref);
-		expect(doc.sourceMap[doc.originals[0].ref]).toBe(ref);
-		expect(doc.originals[0].text).toBe(original);
-		expect(view.split(original)).toHaveLength(2);
-		expect(view).toContain('"state":"unknown"');
-		expect(view).toContain("不要重派");
-		expect(JSON.stringify(doc)).not.toMatch(/invented-approval|sensitive-args|withdrawn-body/);
+		expect(view).toContain("等用户验收"); expect(view).toContain("不要重派");
+		expect(JSON.stringify(doc)).not.toMatch(/PRIVATE-QUEUED|old-op|修订：只保留|reviewed|verifiedRefs|sourceMap/);
+		const abort = new AbortController();
+		await expect(buildRouterHandoff({...raw,signal:abort.signal,logicalId:"main",baseEpoch:1,asOfSeq:10,
+			coach:async()=> { abort.abort(); return "过期草稿"; }})).rejects.toThrow();
 	});
-	it("bounds closed receipts only in the prompt, never hides an older unknown or changes the manifest", async () => {
-		const { input } = fixture();
-		for (let i = 0; i < 80; i++)
-			input.runtime.operations.push({
-				id: "settled-" + i,
-				taskId: "T1",
-				runId: "R1",
-				state: "succeeded",
-				args: "unneeded",
+	it("one bounded model call by default; optional indexed read adds exactly one call and cannot resurrect a withdrawal", async () => {
+		const provider = "handoff-note-test";
+		const h = await createHarness({provider,models:[{id:"note",contextWindow:32768,maxTokens:2048}]});
+		const events = new EventLog(join(h.tempDir,"events-0001.jsonl"));
+		try {
+			const tasks = new TaskStore(events,h.tempDir,()=>{});
+			const models = new ModelStore(join(h.tempDir,"providers.json"));
+			await models.save([{id:provider,name:"Offline",protocol:"messages",baseUrl:"http://localhost:0",apiKey:"faux",models:[defaultModel("note")]}]);
+			const runtime = (await models.whenReady())!;
+			runtime.registerProvider(provider,{api:h.faux.api,apiKey:"faux",baseUrl:"http://localhost:0",models:h.models.map(m=>({...m,type:"chat" as const}))});
+			models.setActive({provider,model:"note",thinkingLevel:"off"});
+			events.append("chat_message",{n:7,role:"user",text:"ORIGINAL",delivery:{status:"done"}});
+			const ref=chatEvidence(events,"#7",false).ref!;
+			const expected = {document:"只保留本地草稿。查询 #7。"};
+			const answer = fauxAssistantMessage(JSON.stringify(expected));
+			const coach=createHandoffCoach({models,events,tasks,canRun:()=>true});
+			const scan = vi.spyOn(events,"scan");
+			h.setResponses([(ctx,opts)=>{
+				expect(getCurrentTools(ctx.messages)).toHaveLength(0);
+				expect(opts?.maxTokens).toBe(1280); expect(opts?.maxRetries).toBe(0);
+				const raw = getMessageText(ctx.messages.at(-1));
+				expect(raw).toContain("工作摘要，热点索引 #7"); expect(raw).toContain("修订：只保留本地草稿"); expect(raw).not.toContain("ORIGINAL");
+				return answer;
+			}]);
+			expect(await coach(fixture())).toBe(expected.document);
+			expect(scan).not.toHaveBeenCalled();
+			const lookup=fauxAssistantMessage(JSON.stringify({read:"#7"}));
+			h.setResponses([lookup,ctx=>{
+				const page=JSON.parse(getMessageText(ctx.messages.at(-1)));
+				expect(page.source).toMatchObject({ref,text:"ORIGINAL",status:"ok"});
+				return answer;
+			}]);
+			expect(await coach(fixture())).toBe(expected.document);
+			expect(scan.mock.calls.every(([options])=>options?.key === "chat:7" || (options?.toSeq !== undefined && options.afterSeq === options.toSeq - 1))).toBe(true);
+			events.append("chat_message",{n:7,role:"user",text:"ORIGINAL",delivery:{status:"interrupted"}});
+			events.append("chat_message",{n:7,role:"user",text:"ORIGINAL",delivery:{status:"cancelled"}});
+			h.setResponses([lookup,ctx=>{
+				const page=JSON.parse(getMessageText(ctx.messages.at(-1)));
+				expect(page.source.status).toBe("missing"); expect(JSON.stringify(page)).not.toContain("ORIGINAL");
+				return lookup;
+			},answer]);
+			await expect(coach(fixture())).rejects.toThrow("INVALID_DOCUMENT");
+			expect(h.getPendingResponseCount()).toBe(1);
+			const withdrawnProjection = fixture();
+			events.append("chat_message",{n:8,role:"user",text:"QUEUED-BODY",delivery:{status:"queued"}});
+			events.append("chat_message",{n:9,role:"user",text:"FAILED-BODY",delivery:{status:"failed",notStarted:true}});
+			events.append("chat_message",{n:10,role:"user",text:"RETAINED-BODY",delivery:{status:"done"}});
+			withdrawnProjection.messages = [
+				{role:"user",content:[{type:"text",text:"[User message #7]\nORIGINAL"},{type:"text",text:"RETRACTED-ATTACHMENT"}],timestamp:1},
+				{role:"user",content:"[User message #8]\nQUEUED-BODY",timestamp:2},
+				{role:"user",content:"[User message #9]\nFAILED-BODY",timestamp:3},
+				{role:"user",content:"[User message #10]\nRETAINED-BODY",timestamp:4},
+			];
+			scan.mockClear();
+			h.setResponses([ctx=>{
+				const raw = getMessageText(ctx.messages.at(-1));
+				expect(raw).not.toMatch(/ORIGINAL|RETRACTED-ATTACHMENT|QUEUED-BODY|FAILED-BODY/);
+				expect(raw).toMatch(/#7.*cancelled.*#8.*queued.*#9.*failed.*RETAINED-BODY/);
+				return answer;
+			}]);
+			expect(await coach(withdrawnProjection)).toBe(expected.document);
+			expect(scan.mock.calls.map(([options])=>options?.key)).toEqual(["chat:7","chat:8","chat:9","chat:10"]);
+			h.setResponses([fauxAssistantMessage(JSON.stringify({read:"#7"})),answer]);
+			const partial=fixture(); partial.messages=[{role:"user",content:"可查 #71",timestamp:0}];
+			await expect(coach(partial)).rejects.toThrow("INVALID_LOOKUP");
+			expect(h.getPendingResponseCount()).toBe(1);
+			const huge=fixture();
+			huge.messages=[{role:"user",content:"汉".repeat(50_000),timestamp:0}];
+			await expect(coach(huge)).rejects.toThrow("HANDOFF_BUDGET");
+			expect(h.getPendingResponseCount()).toBe(1);
+			// Faux does not serialize a provider-specific wire body. Exercise the same
+			// pre-transport hook with an adapter body that has no output limit field.
+			const transport = vi.fn();
+			const adapter = vi.spyOn(runtime, "completeSimple").mockImplementationOnce(async (model, _context, opts)=>{
+				await opts?.onPayload?.({input:"output limit unsupported"}, model);
+				transport();
+				return answer;
 			});
-		const doc = await buildRouterHandoff(input);
-		expect(doc.runtime.operations).toHaveLength(81);
-		const view = renderRouterHandoff(doc);
-		expect(view).toContain('"state":"unknown"');
-		expect(view).toContain('"operations":68');
-		expect(view).toContain("settled-79");
-		expect(view).not.toContain('"settled-0"');
-	});
-
-	it("requires source-backed claims, protected originals and complete coverage", async () => {
-		for (const fault of ["invented", "emptyRef", "lostAnchor", "coverage", "stale"] as const) {
-			const { input, draft } = fixture();
-			if (fault === "invented") draft.sections.state.push({ text: "声称已送达", refs: ["external:999"] });
-			if (fault === "emptyRef") draft.sections.focus[0].refs = [];
-			if (fault === "lostAnchor") draft.sections.requirements = [];
-			if (fault === "coverage") draft.coverage.reviewed++;
-			if (fault === "stale") input.continuity.currentRevision = () => "r:5";
-			await expect(buildRouterHandoff(input)).rejects.toThrow(/HANDOFF_/);
-		}
-	});
-	it("does not submit an incomplete source cohort or commit after an aborted rebuild", async () => {
-		const f = fixture();
-		let called = false;
-		f.input.continuity.readSnapshot = () => ({ ...f.snap, incomplete: true });
-		f.input.continuity.rebuild = async () => {
-			called = true;
-			return f.draft;
-		};
-		await expect(buildRouterHandoff(f.input)).rejects.toThrow("HANDOFF_UNVERIFIED_SNAPSHOT");
-		expect(called).toBe(false);
-		const g = fixture();
-		const ac = new AbortController();
-		g.input.continuity.rebuild = async () => {
-			ac.abort();
-			return g.draft;
-		};
-		await expect(buildRouterHandoff({ ...g.input, signal: ac.signal })).rejects.toThrow();
-	});
-	it("moves many protected source pointers into the separately budgeted appendix without losing provenance", async () => {
-		const { input, snap, draft } = fixture();
-		snap.through = input.asOfSeq = draft.coverage.through = 52;
-		const anchors = Array.from({ length: 50 }, (_, i) => ({
-			ref: `chat:${i + 2}:0:${i.toString(16).padStart(64, "0")}`,
-			text: `原始验收条件 ${i}`,
-			role: "user",
-		}));
-		snap.evidence = [snap.evidence[1], ...anchors];
-		snap.requiredSources = anchors;
-		draft.coverage.batches[0].units = draft.coverage.reviewed = snap.evidence.length;
-		draft.sections.requirements = [{ text: "按全部原始验收条件核对", refs: anchors.map((source) => source.ref) }];
-		const doc = await buildRouterHandoff({ ...input, budget: { summary: 4096, index: 1024 } });
-		const view = renderRouterHandoff(doc);
-		expect(doc.originals).toHaveLength(50);
-		for (const [i, { ref: alias, text }] of doc.originals.entries()) {
-			const canonical = doc.sourceMap[alias];
-			expect(canonical).toBe(anchors[i].ref);
-			expect(text).toBe(anchors[i].text);
-			expect(view).toContain(`[${alias}] ${canonical} ${JSON.stringify(text)}`);
-			expect(view.split(canonical)).toHaveLength(2);
-		}
-		expect(view.split("## sourceMap（原文回查）")[1]).toContain(prior);
-		// The same amount of optional evidence must still respect the hot-index budget.
-		snap.requiredSources = [];
-		await expect(buildRouterHandoff({ ...input, budget: { summary: 4096, index: 1024 } })).rejects.toThrow(
-			"HANDOFF_SEMANTIC_OR_INDEX_TOO_LARGE",
-		);
-	});
-
-	it("limits model prose and the index but not protected raw strings to the prose cap", async () => {
-		const { input, draft } = fixture();
-		draft.sections.focus[0].text = "汉".repeat(3000);
-		await expect(buildRouterHandoff(input)).rejects.toThrow("HANDOFF_SEMANTIC_OR_INDEX_TOO_LARGE");
-		draft.sections.focus[0].text = "短";
-		await expect(buildRouterHandoff({ ...input, budget: { ...input.budget, index: 10 } })).rejects.toThrow(
-			"HANDOFF_SEMANTIC_OR_INDEX_TOO_LARGE",
-		);
+			await expect(coach(fixture())).rejects.toThrow("HANDOFF_BUDGET");
+			expect(transport).not.toHaveBeenCalled();
+			const chosen = models.selection()!;
+			const selection = vi.spyOn(models, "selection").mockReturnValueOnce({ ...chosen,
+				model: { ...chosen.model, api: "openai-codex-responses", maxTokens: 1024 } });
+			adapter.mockClear();
+			await expect(coach(fixture())).rejects.toThrow(/Native Codex has no hard output limit/);
+			expect(adapter).not.toHaveBeenCalled();
+			selection.mockRestore();
+			adapter.mockRestore();
+		} finally {events.close();h.cleanup();}
 	});
 });

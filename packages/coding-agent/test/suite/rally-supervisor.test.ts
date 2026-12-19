@@ -35,10 +35,9 @@ import { createHarness, getMessageText, type Harness } from "./harness.ts";
 function checkpoint(text: string): (context: TranscriptContext) => ReturnType<typeof fauxAssistantMessage> {
 	return context => {
 		const input = JSON.parse(getMessageText(context.messages.findLast(message => message.role === "user")));
-		const refs = input.protectedRefs ?? input.required?.map((source: { ref: string }) => source.ref) ?? [];
+		const refs = input.required?.map((source: { ref: string }) => source.ref) ?? [];
 		return fauxAssistantMessage(JSON.stringify({
 			sections: { focus: [{ text, refs }], requirements: [], state: [], decisions: [], open: [], lookup: [] },
-			...(input.requiredReview ? { reviewed: input.requiredReview } : {}),
 		}));
 	};
 }

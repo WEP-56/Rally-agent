@@ -14,6 +14,7 @@ export type EventKind =
 	| "chat_queue_paused"
 	| "chat_reset"
 	| "router_handoff"
+	| "router_usage"
 	| "chat_compacted"
 	| "segment_rotated"
 	| "process_stopped"

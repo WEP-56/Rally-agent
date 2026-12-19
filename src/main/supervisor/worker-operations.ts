@@ -28,14 +28,24 @@ function signature(tool: string, args: unknown): string {
 
 export class WorkerOperations {
 	private readonly active = new Set<string>();
+	// Only unresolved mutations belong in a Router snapshot; completed receipts stay in byTask.
+	private readonly pending = new Map<string, Map<string, WorkerOperation>>();
 	private readonly byTask = new Map<string, Map<string, WorkerOperation>>();
 	private readonly events: EventLog;
 	constructor(events: EventLog) { this.events = events; }
 	restore(taskId: string, op: WorkerOperation): void {
 		const ops = this.byTask.get(taskId) ?? new Map<string, WorkerOperation>();
-		ops.set(JSON.stringify([op.runId, op.id]), op); this.byTask.set(taskId, ops);
+		const key = JSON.stringify([op.runId, op.id]);
+		ops.set(key, op); this.byTask.set(taskId, ops);
+		const pending = this.pending.get(taskId);
+		if (op.signature && (op.state === "running" || op.state === "unknown")) {
+			if (pending) pending.set(key, op); else this.pending.set(taskId, new Map([[key, op]]));
+		} else if (pending?.delete(key) && !pending.size) this.pending.delete(taskId);
 	}
-	forget(taskId: string): void { this.byTask.delete(taskId); }
+	forget(taskId: string): void { this.byTask.delete(taskId); this.pending.delete(taskId); }
+	handoffState() {
+		return [...this.pending].flatMap(([taskId, ops]) => [...ops.values()].map(({id,runId,state}) => ({id,taskId,runId,state})));
+	}
 	list(taskId: string): WorkerOperation[] { return Array.from(this.byTask.get(taskId)?.values() ?? []); }
 	/** A "running" record with no live execution means the receipt was never committed. */
 	unresolved(task: Task): WorkerOperation[] {
