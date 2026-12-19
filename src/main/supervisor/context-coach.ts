@@ -1,6 +1,7 @@
 // Disposable, read-only handoff writer. Ordinary compression has no Coach or history-rebuild phase.
 import type { AgentMessage } from "@rally/agent-core";
 import { contentText, normalizeContext } from "@rally/ai";
+import { clampReasoning, thinkingBudgetForLevel } from "@rally/ai/api/simple-options";
 import { estimateProviderInput, estimateRequestInput, estimateRequestText, providerOutputLimit, type ContinuityCompactionHost } from "@rally/coding-agent";
 import type { ActiveSelection } from "../../shared/models.ts";
 import type { ModelStore } from "../model-store.ts";
@@ -84,7 +85,18 @@ export function createHandoffCoach(options: { models: ModelStore; events: EventL
 		// Native Codex cannot cap this request, even if its configured model metadata says otherwise.
 		if (model.api === "openai-codex-responses") throw Error("HANDOFF_BUDGET: Native Codex has no hard output limit; choose a different Coach model");
 		const window = Math.min(model.contextWindow, CALL_TOKENS);
-		const maxTokens = Math.min(model.maxTokens, input.budget.summary + input.budget.index, Math.floor(window / 4));
+		const documentLimit = Math.min(model.maxTokens, input.budget.summary + input.budget.index, Math.floor(window / 4));
+		// Only budget-based Messages adds thinking to the requested answer limit.
+		const adaptive = model.compat && "forceAdaptiveThinking" in model.compat && model.compat.forceAdaptiveThinking;
+		const effort = model.api === "anthropic-messages" && !adaptive ? clampReasoning(reasoning) : undefined;
+		let thinking = 0;
+		if (effort) {
+			// Leave at least one document's worth of input space on small windows.
+			const available = Math.min(model.maxTokens, window - documentLimit) - documentLimit;
+			thinking = Math.min(thinkingBudgetForLevel(effort), available);
+			if (thinking < 1024) throw Error("HANDOFF_BUDGET: insufficient room for Messages thinking");
+		}
+		const outputLimit = documentLimit + thinking;
 		// Resolve only IDs present in this execution projection. The optional second pass
 		// reuses those exact results; MainAgent cancels the candidate on a new event.
 		const statuses = new Map<string, string | undefined>();
@@ -93,22 +105,24 @@ export function createHandoffCoach(options: { models: ModelStore; events: EventL
 			return statuses.get(id);
 		};
 		current();
-		const page = coachPage(input, window - maxTokens, hiddenStatus);
+		const page = coachPage(input, window - outputLimit, hiddenStatus);
 		const ask = async (source?: unknown) => {
 			current();
 			const data = source === undefined ? page : {
-				...coachPage(input, window - maxTokens - estimateRequestText(JSON.stringify(source)), hiddenStatus), source, final: true,
+				...coachPage(input, window - outputLimit - estimateRequestText(JSON.stringify(source)), hiddenStatus), source, final: true,
 			};
 			const context = normalizeContext({ systemPrompt: HANDOFF_COACH_PROMPT, messages: [
 				{ role: "user", timestamp: 0, content: JSON.stringify(data) },
 			] });
 			const projected = estimateRequestInput(context.messages, model);
-			if (projected + maxTokens + 128 > window) throw Error("HANDOFF_BUDGET: Coach request too large");
-			const response = await runtime.completeSimple(model, context, { maxTokens, maxRetries: 0, reasoning, signal, cacheRetention: "none",
+			if (projected + outputLimit + 128 > window) throw Error("HANDOFF_BUDGET: Coach request too large");
+			const response = await runtime.completeSimple(model, context, {
+				maxTokens: documentLimit, maxRetries: 0, reasoning, signal, cacheRetention: "none",
+				thinkingBudgets: effort ? { [effort]: thinking } : undefined,
 				onPayload(payload, routed) {
 					current();
 					const output = providerOutputLimit(payload) ?? routed.maxTokens;
-					if (output > maxTokens || Math.max(projected, estimateProviderInput(payload)) + output > Math.min(window, routed.contextWindow))
+					if (output > outputLimit || Math.max(projected, estimateProviderInput(payload)) + output > Math.min(window, routed.contextWindow))
 						throw Error("HANDOFF_BUDGET: serialized Coach request too large");
 				},
 			});
@@ -128,7 +142,7 @@ export function createHandoffCoach(options: { models: ModelStore; events: EventL
 			reply = await ask("text" in record ? { ref, status: record.status, text: record.text, more: !!record.nextCursor } : { ref, status: record.status });
 		}
 		if (!reply || reply.read !== undefined || typeof reply.document !== "string" || !reply.document.trim() ||
-			estimateRequestText(reply.document) > maxTokens) throw Error("HANDOFF_COACH_INVALID_DOCUMENT");
+			estimateRequestText(reply.document) > documentLimit) throw Error("HANDOFF_COACH_INVALID_DOCUMENT");
 		return reply.document.trim();
 	};
 }

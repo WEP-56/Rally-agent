@@ -1,5 +1,6 @@
 import { join } from "node:path";
-import { fauxAssistantMessage, getCurrentTools } from "@rally/ai";
+import { fauxAssistantMessage, getCurrentTools, normalizeContext } from "@rally/ai";
+import { streamSimple } from "@rally/ai/api/anthropic-messages";
 import { describe, expect, it, vi } from "vitest";
 import { createHarness, getMessageText } from "./harness.ts";
 import { ModelStore } from "../../../../src/main/model-store.ts";
@@ -130,6 +131,32 @@ describe("handoff-only Coach and clean note", () => {
 			adapter.mockClear();
 			await expect(coach(fixture())).rejects.toThrow(/Native Codex has no hard output limit/);
 			expect(adapter).not.toHaveBeenCalled();
+			const levels = vi.spyOn(models, "levelsFor").mockReturnValue(["off", "medium", "high"]);
+			const request = fixture();
+			request.budget = { summary: 4096, index: 1024 };
+			for (const [level, adaptive, limit] of [
+				["off", false, 5120], ["medium", false, 13312], ["high", false, 16384], ["medium", true, 5120],
+			] as const) {
+				const model = { ...chosen.model, api: "anthropic-messages" as const, contextWindow: 131072,
+					maxTokens: 16384, compat: { forceAdaptiveThinking: adaptive } };
+				selection.mockReturnValueOnce({ ...chosen, model, thinkingLevel: level });
+				adapter.mockImplementationOnce(async (_, context, options) => {
+					let payload: unknown;
+					await streamSimple(model, normalizeContext(context), {
+						...options, apiKey: "faux",
+						fetch: async () => { throw Error("offline only"); },
+						onPayload(body) {
+							payload = body;
+							throw Error("stop before transport");
+						},
+					}).result();
+					expect(payload).toMatchObject({ max_tokens: limit });
+					await options?.onPayload?.(payload, model);
+					return answer;
+				});
+				expect(await coach(request)).toBe(expected.document);
+			}
+			levels.mockRestore();
 			selection.mockRestore();
 			adapter.mockRestore();
 		} finally {events.close();h.cleanup();}
