@@ -1,4 +1,4 @@
-import { IpcChannel as C, IpcEvent, type ChatEvent, type ChatState, type TaskEvent } from "./ipc.ts";
+import { IpcChannel as C, IpcEvent, type ChatEvent, type ChatLine, type ChatState, type TaskEvent } from "./ipc.ts";
 import { CHAT_HOT_LIMIT, chatHotWindow } from "./chat-paging.ts";
 import { questionViews, taskBoardSummary, taskSummary, type TaskBoard } from "./task.ts";
 
@@ -16,23 +16,30 @@ export function taskEventSummary(event: TaskEvent): TaskEvent {
 		: { ...event, board: taskBoardSummary(event.board) };
 }
 
+const chatLineNumber = (line: ChatLine) => Number(line.id.slice(1));
+
 export function applyChat(state: ChatState, event: ChatEvent): ChatState {
 	if (event.type === "snapshot") return event.state;
 	if (event.type === "busy") return { ...state, busy: event.busy };
 	if (event.type === "header") return { ...state, header: event.header };
 	const message = event.message;
-	const found = state.messages.some((line) => line.id === message.id);
-	const messages = found
-		? state.messages.map((line) => (line.id === message.id ? message : line))
-		: [...state.messages, message];
-	const cutoff = Math.max(0, messages.length - CHAT_HOT_LIMIT);
-	if (!cutoff) return { ...state, messages };
+	const messages = [...state.messages];
+	const existing = messages.findIndex(line => line.id === message.id);
+	if (existing >= 0) messages[existing] = message;
+	else {
+		// Detached tool results can update an already evicted line. Its old ID is not a new tail row.
+		const id = chatLineNumber(message);
+		const newer = messages.findIndex(line => chatLineNumber(line) > id);
+		messages.splice(newer < 0 ? messages.length : newer, 0, message);
+	}
+	if (messages.length <= CHAT_HOT_LIMIT) return { ...state, messages };
 	const bounded = chatHotWindow(messages);
-	const evicted = messages.length > bounded.length;
+	const floor = chatLineNumber(bounded.at(-CHAT_HOT_LIMIT)!);
+	const hasArchive = state.historyBefore !== undefined || messages.length > bounded.length;
 	return {
 		...state,
 		messages: bounded,
-		historyBefore: evicted ? Number(bounded.at(-CHAT_HOT_LIMIT)!.id.slice(1)) : state.historyBefore,
+		historyBefore: hasArchive ? Math.max(state.historyBefore ?? floor, floor) : undefined,
 	};
 }
 

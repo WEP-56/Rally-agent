@@ -114,7 +114,12 @@ describe("backscroll through the chat panel", () => {
     await click("加载更早消息");
     expect(rows()).toEqual([2, ...ids(161, 400), ...ids(441, 600)]);
     last = 800;
-    await act(async () => notify({ type: "snapshot", state: snapshot(last) }));
+    await act(async () => {
+      notify({ type: "message", message: { ...line(7), text: "已归档的工具刚结束" } });
+      for (const n of ids(601, last)) notify({ type: "message", message: line(n) });
+    });
+    expect(rows()).toEqual([2, ...ids(161, 400), ...ids(641, 800)]);
+    expect(host.querySelector("[data-history-section=gap]")?.nextElementSibling?.getAttribute("data-chat-line")).toBe("#641");
     for (let cursor = 400; cursor < 640; cursor += 40) {
       await click("加载较新消息");
       expect(history.mock.lastCall?.[0]).toEqual({ conversationId: "main", after: cursor });
